@@ -1,5 +1,7 @@
 # NearRemote · 网页遥控
 
+**[⬇ 下载 NearRemote.exe（Windows x64）](https://github.com/1900zyh/nearremote/releases/latest/download/NearRemote.exe)** · [版本说明](https://github.com/1900zyh/nearremote/releases/latest) · [SHA-256 校验文件](https://github.com/1900zyh/nearremote/releases/latest/download/NearRemote.exe.sha256)
+
 用 iPhone、iPad 的 Safari 或其他移动浏览器查看、操作同一局域网里的 Windows 电脑。电脑运行主机服务，移动设备只需打开网页。
 
 ## Windows 单文件版
