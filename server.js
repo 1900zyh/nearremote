@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isIPv4 } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -19,6 +20,7 @@ const MAX_TRUSTED_DEVICES = 100;
 const MAX_TRUST_STORE_BYTES = 128 * 1024;
 const MAX_FRAME_BYTES = 12 * 1024 * 1024;
 const FRAME_CACHE_MS = 15;
+const VIEWING_WINDOW_MS = 3000;
 const CURSOR_CACHE_MS = 25;
 const CURSOR_SHAPES = new Set(['arrow', 'text', 'hand', 'wait', 'crosshair', 'size-we', 'size-ns', 'size-nwse', 'size-nesw', 'move', 'not-allowed']);
 export const SCREEN_PROFILES = Object.freeze({
@@ -30,14 +32,20 @@ const screenProfileList = () => Object.entries(SCREEN_PROFILES).map(([id, profil
   id, label: profile.label, width: profile.maxWidth, height: profile.maxHeight, quality: profile.quality,
 }));
 const ALLOWED_KEYS = new Set(['ENTER', 'TAB', 'BACKSPACE', 'ESC', 'SPACE', 'UP', 'DOWN', 'LEFT', 'RIGHT']);
-const STATIC_FILES = new Map([
+const CONTROLLER_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+  ['/theme.css', ['theme.css', 'text/css; charset=utf-8']],
+  ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
+  ['/alpine-night.jpg', ['alpine-night.jpg', 'image/jpeg']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
+]);
+const HOST_FILES = new Map([
   ['/host', ['host.html', 'text/html; charset=utf-8']],
   ['/host.js', ['host.js', 'text/javascript; charset=utf-8']],
+  ['/host-qr.js', ['host-qr.js', 'text/javascript; charset=utf-8']],
   ['/host.css', ['host.css', 'text/css; charset=utf-8']],
 ]);
 const RESPONSE_HEADERS = {
@@ -197,14 +205,40 @@ function writeTrustStore(filename, devices) {
   }
 }
 
-function localIPv4Addresses(interfaces = os.networkInterfaces()) {
-  const result = new Set(['127.0.0.1', 'localhost', '::1']);
-  for (const addresses of Object.values(interfaces)) {
-    for (const item of addresses || []) {
-      if (item.family === 'IPv4' && !item.internal && isPrivateAddress(item.address)) result.add(item.address);
+const INTERFACE_PRIORITY = { wifi: 0, ethernet: 1, other: 2, virtual: 3 };
+
+function interfaceKind(name) {
+  // Check virtual adapters first: many include “Ethernet” or “Wi-Fi” in their name.
+  if (/vethernet|vmware|vmnet|virtual|vbox|hyper-v|wsl|docker|vpn|wireguard|tailscale|zerotier|虚拟/i.test(name)
+    || /wi[- ]?fi direct|^(?:local area connection|本地连接)\s*\*/i.test(name)) return 'virtual';
+  if (/wi[- ]?fi|wlan|wireless|无线/i.test(name)) return 'wifi';
+  if (/ethernet|以太网|local area connection|本地连接|^eth\d/i.test(name)) return 'ethernet';
+  return 'other';
+}
+
+function localNetwork(port, networkInterfaces = os.networkInterfaces) {
+  let adapters;
+  try { adapters = networkInterfaces(); }
+  catch { adapters = {}; } // Keep the local console reachable during network transitions.
+  const candidates = [];
+  for (const [name, items] of Object.entries(adapters || {})) {
+    if (!Array.isArray(items)) continue;
+    const kind = interfaceKind(name);
+    for (const item of items) {
+      if (item?.family !== 'IPv4' || item.internal || !isIPv4(item.address)
+        || isLoopback(item.address) || !isPrivateAddress(item.address)) continue;
+      candidates.push({ name, kind, address: item.address });
     }
   }
-  return result;
+  candidates.sort((a, b) => INTERFACE_PRIORITY[a.kind] - INTERFACE_PRIORITY[b.kind]);
+  const addresses = new Set(['127.0.0.1', 'localhost', '::1']);
+  const interfaces = [];
+  for (const { name, kind, address } of candidates) {
+    if (addresses.has(address)) continue;
+    addresses.add(address);
+    interfaces.push({ name, kind, url: `http://${address}:${port}` });
+  }
+  return { addresses, interfaces, urls: interfaces.map((item) => item.url) };
 }
 
 function hostWithoutPort(header) {
@@ -350,6 +384,22 @@ function normalizeInput(value) {
     case 'text':
       if (typeof value.text !== 'string' || value.text.length > 2000) invalid('文字最多 2000 个字符');
       return { action: 'text', text: value.text };
+    case 'text-edit': {
+      const counts = ['moveBefore', 'deleteBefore', 'moveAfter'].map((name) => value[name] === undefined ? 0 : value[name]);
+      if (counts.some((count) => !Number.isSafeInteger(count) || count < 0 || count > 2000)
+        || counts.reduce((total, count) => total + count, 0) > 4000) invalid('文字编辑范围无效');
+      if (typeof value.text !== 'string' || value.text.length > 2000) invalid('文字最多 2000 个字符');
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value.text)) invalid('文字包含不支持的控制字符');
+      // Unicode injection must not split surrogate pairs into invalid key data.
+      for (let index = 0; index < value.text.length; index++) {
+        const unit = value.text.charCodeAt(index);
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+          const next = value.text.charCodeAt(++index);
+          if (!(next >= 0xDC00 && next <= 0xDFFF)) invalid('文字包含无效的 Unicode 字符');
+        } else if (unit >= 0xDC00 && unit <= 0xDFFF) invalid('文字包含无效的 Unicode 字符');
+      }
+      return { action: 'text-edit', moveBefore: counts[0], deleteBefore: counts[1], text: value.text, moveAfter: counts[2] };
+    }
     case 'key':
       if (!ALLOWED_KEYS.has(value.key)) invalid('不支持这个按键');
       return { action: 'key', key: value.key };
@@ -399,6 +449,7 @@ export function createRemoteServer(options = {}) {
     serverId,
     deviceName: options.deviceName || os.hostname(),
     screen: options.screen || null,
+    layoutRevision: 1,
     code: options.pairCode || String(randomInt(100000, 1_000_000)),
     codeExpiresAt: Date.now() + PAIR_CODE_TTL_MS,
     pairRequests: new Map(),
@@ -451,14 +502,70 @@ export function createRemoteServer(options = {}) {
   let captureRunning = false;
   let cursorSample = null;
   let cursorSampling = null;
+  let layoutSampling = null;
+  let lastLayoutSampleAt = -Infinity;
+  const layoutProvider = typeof options.layoutProvider === 'function' ? options.layoutProvider : null;
+  const layoutCacheMs = options.layoutCacheMs ?? 750;
+  const layoutIntervalMs = options.layoutIntervalMs ?? 1000;
+  const layoutChangedError = () => Object.assign(new Error('显示器布局已更新，请重新获取画面'), { status: 409, code: 'LAYOUT_CHANGED' });
+  const normalizeLayout = (value) => {
+    if (!value || !Number.isSafeInteger(value.width) || value.width < 2 || value.width > 16384
+      || !Number.isSafeInteger(value.height) || value.height < 2 || value.height > 16384
+      || !Array.isArray(value.displays) || !value.displays.length || value.displays.length > 4) throw new Error('Invalid desktop layout');
+    const displays = value.displays.map((display) => {
+      if (!display || !['index', 'x', 'y', 'width', 'height'].every((name) => Number.isSafeInteger(display[name]))
+        || display.index < 0 || display.index > 15 || display.x < 0 || display.y < 0
+        || display.width < 2 || display.height < 2 || display.x + display.width > value.width || display.y + display.height > value.height
+        || typeof display.primary !== 'boolean') throw new Error('Invalid desktop layout');
+      return { index: display.index, x: display.x, y: display.y, width: display.width, height: display.height, primary: display.primary };
+    }).sort((left, right) => left.index - right.index);
+    if (new Set(displays.map((display) => display.index)).size !== displays.length) throw new Error('Invalid desktop layout');
+    return { width: value.width, height: value.height, displays };
+  };
+  let layoutSignature;
+  try { layoutSignature = JSON.stringify(normalizeLayout(state.screen)); } catch { layoutSignature = JSON.stringify(state.screen); }
+  const refreshLayout = async (force = false) => {
+    if (!layoutProvider || state.closed) return state.screen;
+    if (layoutSampling) return layoutSampling;
+    if (!force && Date.now() - lastLayoutSampleAt < layoutCacheMs) return state.screen;
+    const task = (async () => {
+      try {
+        const next = normalizeLayout(await layoutProvider());
+        if (state.closed) return state.screen;
+        const signature = JSON.stringify(next);
+        if (signature !== layoutSignature) {
+          state.screen = next;
+          layoutSignature = signature;
+          state.layoutRevision++;
+          frameCache.clear();
+          cursorSample = null;
+          for (const job of captureQueue.splice(0)) {
+            pendingCaptures.delete(job.key);
+            job.reject(layoutChangedError());
+          }
+          for (const stream of [...videoStreams.values()]) stream.stop();
+          // Reuse the selected encoder, but rebuild its monitor inputs and codecs.
+          await videoFactory.initialize?.({ screen: next, displays: next.displays });
+          void releaseButtons();
+        }
+      } catch {
+        // A temporary desktop transition must not erase the last valid layout
+        // or any remembered device authorization.
+      } finally { lastLayoutSampleAt = Date.now(); }
+      return state.screen;
+    })();
+    layoutSampling = task;
+    try { return await task; } finally { if (layoutSampling === task) layoutSampling = null; }
+  };
   const cursorUnavailable = () => Object.assign(new Error('暂时无法读取电脑鼠标状态'), { status: 503 });
   const getCursor = () => {
     if (state.closed) return Promise.reject(cursorUnavailable());
     if (cursorSample && Date.now() - cursorSample.sampledAt < CURSOR_CACHE_MS) return Promise.resolve(cursorSample);
     if (cursorSampling) return cursorSampling;
+    const layoutRevision = state.layoutRevision;
     cursorSampling = Promise.resolve().then(() => cursorBridge.send('cursor')).then((result) => {
       const value = result?.data;
-      if (state.closed || !value || typeof value !== 'object'
+      if (state.closed || layoutRevision !== state.layoutRevision || !value || typeof value !== 'object'
         || !Number.isFinite(value.x) || value.x < 0 || value.x > 1
         || !Number.isFinite(value.y) || value.y < 0 || value.y > 1
         || ['visible', 'leftDown', 'rightDown'].some((key) => typeof value[key] !== 'boolean')
@@ -472,6 +579,7 @@ export function createRemoteServer(options = {}) {
     return cursorSampling;
   };
   const queueInput = (action, data = {}, ownerToken) => {
+    const layoutRevision = state.layoutRevision;
     const limit = action === 'button' && data.down === false ? 128 : 64;
     if (queuedInputs >= limit) {
       const error = new Error('控制请求繁忙，请稍候');
@@ -485,6 +593,7 @@ export function createRemoteServer(options = {}) {
         error.status = 401;
         throw error;
       }
+      if (ownerToken && layoutRevision !== state.layoutRevision) throw layoutChangedError();
       return bridge.send(action, data);
     });
     inputWork = result.catch(() => {}).finally(() => { queuedInputs--; });
@@ -499,36 +608,50 @@ export function createRemoteServer(options = {}) {
         const job = captureQueue.shift();
         const profile = SCREEN_PROFILES[job.profileId];
         try {
+          if (job.layoutRevision !== state.layoutRevision) throw layoutChangedError();
+          const screen = state.screen || { width: 1920, height: 1080 };
           const started = performance.now();
           const result = await captureBridge.send('screen', { maxWidth: profile.maxWidth, maxHeight: profile.maxHeight, quality: profile.quality });
           if (state.closed) throw closedCaptureError();
+          if (job.layoutRevision !== state.layoutRevision) throw layoutChangedError();
           if (typeof result.data !== 'string' || result.data.length > Math.ceil(MAX_FRAME_BYTES / 3) * 4) throw new Error('屏幕图像过大或格式无效');
           const image = Buffer.from(result.data, 'base64');
           if (image.length > MAX_FRAME_BYTES) throw new Error('屏幕图像过大');
-          const screen = state.screen || { width: 1920, height: 1080 };
           const scale = Math.min(1, profile.maxWidth / screen.width, profile.maxHeight / screen.height);
           const frame = {
             image, capturedAt: Date.now(), captureMs: Math.round((performance.now() - started) * 10) / 10,
             width: Math.max(1, Math.round(screen.width * scale)), height: Math.max(1, Math.round(screen.height * scale)),
+            layoutRevision: job.layoutRevision, desktopWidth: screen.width, desktopHeight: screen.height,
           };
           frameCache.set(job.profileId, frame);
           job.resolve(frame);
         } catch (error) { job.reject(error); }
-        finally { pendingCaptures.delete(job.profileId); }
+        finally { pendingCaptures.delete(job.key); }
       }
     } finally { captureRunning = false; }
   };
-  const getFrame = (profileId) => {
+  const requestFrame = (profileId) => {
     if (state.closed) return Promise.reject(closedCaptureError());
     const cached = frameCache.get(profileId);
-    if (cached && Date.now() - cached.capturedAt < FRAME_CACHE_MS) return Promise.resolve(cached);
-    if (pendingCaptures.has(profileId)) return pendingCaptures.get(profileId);
+    if (cached && cached.layoutRevision === state.layoutRevision && Date.now() - cached.capturedAt < FRAME_CACHE_MS) return Promise.resolve(cached);
+    const key = `${state.layoutRevision}:${profileId}`;
+    if (pendingCaptures.has(key)) return pendingCaptures.get(key);
     // Only the three allowlisted profiles can enter this FIFO. Requests for the
     // same profile share its pending capture, keeping native work bounded.
-    const promise = new Promise((resolve, reject) => { captureQueue.push({ profileId, resolve, reject }); });
-    pendingCaptures.set(profileId, promise);
+    const promise = new Promise((resolve, reject) => { captureQueue.push({ key, profileId, layoutRevision: state.layoutRevision, resolve, reject }); });
+    pendingCaptures.set(key, promise);
     void runCaptures();
     return promise;
+  };
+  const getFrame = async (profileId) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await refreshLayout();
+      try {
+        const frame = await requestFrame(profileId);
+        if (frame.layoutRevision === state.layoutRevision) return frame;
+      } catch (error) { if (error.code !== 'LAYOUT_CHANGED') throw error; }
+    }
+    throw Object.assign(new Error('显示器正在切换，请稍后重试'), { status: 503 });
   };
   const releaseButtons = async (token) => {
     const entries = token ? [[token, heldButtons.get(token)]] : [...heldButtons.entries()];
@@ -634,7 +757,19 @@ export function createRemoteServer(options = {}) {
       if (request.status === 'pending') expireRequest(request);
     }
   };
-  const addresses = options.addresses || localIPv4Addresses();
+  // Advertise and accept addresses from the same snapshot. A DHCP change is
+  // picked up on demand without enumerating adapters for every frame or input.
+  const networkCacheMs = options.networkCacheMs ?? 1000;
+  let networkSnapshot;
+  let networkExpiresAt = -Infinity;
+  const currentNetwork = () => {
+    const now = performance.now();
+    if (now >= networkExpiresAt) {
+      networkSnapshot = localNetwork(server.address()?.port || 3211, options.networkInterfaces);
+      networkExpiresAt = now + networkCacheMs;
+    }
+    return networkSnapshot;
+  };
   const allowRequest = rateLimiter({ windowMs: 1000, max: 120 });
   const pairAttempts = rateLimiter({ windowMs: 10 * 60_000, max: MAX_PAIR_ATTEMPTS_PER_WINDOW });
   const pollAttempts = rateLimiter({ windowMs: 1000, max: 30 });
@@ -643,11 +778,15 @@ export function createRemoteServer(options = {}) {
   const videoAttempts = rateLimiter({ windowMs: 10_000, max: 10 });
   const cleanupTimer = setInterval(cleanPairRequests, 30_000);
   cleanupTimer.unref();
+  const layoutTimer = layoutProvider ? setInterval(() => { void refreshLayout(); }, layoutIntervalMs) : null;
+  layoutTimer?.unref();
 
   const server = http.createServer(async (req, res) => {
     if (state.closed) return writeJson(res, 503, { error: '控制服务正在关闭' });
     const ip = clientIp(req);
     if (!isPrivateAddress(ip)) return writeJson(res, 403, { error: '仅允许局域网设备连接' });
+    const network = currentNetwork();
+    const addresses = options.addresses || network.addresses;
     if (!addresses.has(hostWithoutPort(req.headers.host))) return writeJson(res, 421, { error: '此地址不属于本机局域网服务' });
     const origin = req.headers.origin;
     if (origin && origin !== `http://${req.headers.host}`) return writeJson(res, 403, { error: '跨站请求不允许' });
@@ -656,10 +795,11 @@ export function createRemoteServer(options = {}) {
       try { url = new URL(req.url, `http://${req.headers.host}`); }
       catch { return writeJson(res, 400, { error: '请求地址无效' }); }
       const local = isLoopback(ip);
-      const hostRoute = url.pathname === '/host' || url.pathname === '/host.js' || url.pathname === '/host.css' || url.pathname.startsWith('/api/host/');
-      if (hostRoute && !local) return writeJson(res, 403, { error: '管理面板只允许在这台电脑上打开' });
-      if (STATIC_FILES.has(url.pathname) && req.method === 'GET') {
-        const [filename, contentType] = STATIC_FILES.get(url.pathname);
+      const hostFile = HOST_FILES.get(url.pathname);
+      if (!local && (hostFile || url.pathname.startsWith('/api/host/'))) return writeJson(res, 403, { error: '管理面板只允许在这台电脑上打开' });
+      const asset = hostFile || CONTROLLER_FILES.get(url.pathname);
+      if (asset && req.method === 'GET') {
+        const [filename, contentType] = asset;
         let body;
         try { body = await fs.readFile(path.join(ROOT, 'public', filename)); }
         catch (error) {
@@ -673,15 +813,24 @@ export function createRemoteServer(options = {}) {
       if (url.pathname.startsWith('/api/host/')) {
         if (!safeEqual(req.headers['x-host-token'], hostToken)) return writeJson(res, 403, { error: '管理凭证无效，请重新打开本机管理页' });
         if (req.method === 'GET' && url.pathname === '/api/host/state') {
+          await refreshLayout();
           cleanPairRequests();
+          // Only successful media writes renew viewing. A remembered session or
+          // an open but stalled video response can outlive the actual transfer.
+          const now = performance.now();
           return writeJson(res, 200, {
             deviceName: state.deviceName,
             code: state.code,
             codeExpiresAt: new Date(state.codeExpiresAt).toISOString(),
             screen: state.screen || { width: 1920, height: 1080 },
-            urls: getLocalUrls(server.address()?.port || 3211),
+            layoutRevision: state.layoutRevision,
+            urls: network.urls,
+            interfaces: network.interfaces,
             requests: [...state.pairRequests.values()].map(({ requestId, name, ip: address, status, expiresAt }) => ({ requestId, name, ip: address, status, expiresAt: new Date(expiresAt).toISOString() })),
-            sessions: knownSessions().map(({ id, name, ip: address, issuedAt, remembered, connected }) => ({ id, name, ip: address, issuedAt: new Date(issuedAt).toISOString(), remembered, connected })),
+            sessions: knownSessions().map(({ id, name, ip: address, issuedAt, remembered, connected, lastFrameSentAt }) => ({
+              id, name, ip: address, issuedAt: new Date(issuedAt).toISOString(), remembered, connected,
+              viewing: Number.isFinite(lastFrameSentAt) && now - lastFrameSentAt < VIEWING_WINDOW_MS,
+            })),
           });
         }
         if (req.method === 'POST' && url.pathname === '/api/host/decision') {
@@ -716,6 +865,7 @@ export function createRemoteServer(options = {}) {
         return writeJson(res, 404, { error: '未找到管理接口' });
       }
       if (req.method === 'GET' && url.pathname === '/api/status') {
+        await refreshLayout();
         const codecsByFps = videoCodecsByFps(state.screen);
         return writeJson(res, 200, {
           service: 'nearremote',
@@ -723,10 +873,11 @@ export function createRemoteServer(options = {}) {
           ...(local ? { localProcess: { pid: process.pid, projectDirectory: ROOT } } : {}),
           deviceName: state.deviceName,
           screen: state.screen || { width: 1920, height: 1080 },
+          layoutRevision: state.layoutRevision,
           screenProfiles: screenProfileList(),
           video: { ...videoCapabilities, codecs: codecsByFps['60'], codecsByFps },
           pairingExpiresAt: new Date(state.codeExpiresAt).toISOString(),
-          urls: getLocalUrls(server.address()?.port || 3211),
+          urls: network.urls,
           isLocalHost: local,
         });
       }
@@ -783,6 +934,10 @@ export function createRemoteServer(options = {}) {
       if (req.method === 'GET' && url.pathname === '/api/video.mp4') {
         const session = authenticate(req);
         if (!session) return writeJson(res, 401, { error: '请先配对并授权' });
+        await refreshLayout();
+        if (!state.tokens.has(session.token)) return writeJson(res, 401, { error: '控制授权已撤销' });
+        const layoutRevision = state.layoutRevision;
+        const desktop = state.screen || { width: 1920, height: 1080 };
         const profiles = url.searchParams.getAll('profile');
         const rates = url.searchParams.getAll('fps');
         const profileId = profiles[0] || 'balanced';
@@ -814,7 +969,7 @@ export function createRemoteServer(options = {}) {
         req.once('aborted', stop);
         res.once('close', stop);
         try {
-          source = await videoFactory({ profileId, fps, screen: state.screen || { width: 1920, height: 1080 } });
+          source = await videoFactory({ profileId, fps, screen: desktop });
           if (stopped) { source.stop?.(); return; }
           const timeout = new Promise((_, reject) => {
             startupTimer = setTimeout(() => reject(Object.assign(new Error('视频采集启动超时'), { status: 503 })), 11_000);
@@ -822,20 +977,24 @@ export function createRemoteServer(options = {}) {
           });
           const metadata = source.ready ? await Promise.race([source.ready, timeout]) : source;
           clearTimeout(startupTimer);
-          if (stopped || state.closed || !state.tokens.has(session.token)) { stop(); return; }
-          const dimensions = videoDimensions(state.screen || { width: 1920, height: 1080 }, VIDEO_PROFILES[profileId]);
+          if (stopped || state.closed || !state.tokens.has(session.token) || layoutRevision !== state.layoutRevision) { stop(); return; }
+          const dimensions = videoDimensions(desktop, VIDEO_PROFILES[profileId]);
           res.writeHead(200, {
             ...RESPONSE_HEADERS, 'Content-Type': 'video/mp4', 'X-Video-Codec': metadata.codec || source.codec || videoEncodingProfile(profileId, fps, state.screen).codec,
             'X-Video-Width': metadata.width || dimensions.width, 'X-Video-Height': metadata.height || dimensions.height,
             'X-Video-Fps': fps, 'X-Accel-Buffering': 'no',
+            'X-Layout-Revision': layoutRevision, 'X-Desktop-Width': desktop.width, 'X-Desktop-Height': desktop.height,
           });
           res.flushHeaders();
           authTimer = setInterval(() => { if (!state.tokens.has(session.token) || state.closed) stop(); }, 1000);
           authTimer.unref();
+          const onVideoWritten = (error) => {
+            if (!error && !stopped) session.lastFrameSentAt = performance.now();
+          };
           source.stdout.on('data', (chunk) => {
-            if (stopped) return;
+            if (stopped || !chunk.length) return;
             if (!state.tokens.has(session.token) || chunk.length > 2 * 1024 * 1024 || res.writableLength > 2 * 1024 * 1024) { stop(); return; }
-            if (!res.write(chunk)) {
+            if (!res.write(chunk, onVideoWritten)) {
               source.stdout.pause();
               clearTimeout(stallTimer);
               stallTimer = setTimeout(stop, 1500);
@@ -879,8 +1038,10 @@ export function createRemoteServer(options = {}) {
           'X-Frame-Width': frame.width, 'X-Frame-Height': frame.height,
           'X-Frame-Profile': profileId, 'X-Frame-Quality': SCREEN_PROFILES[profileId].quality,
           'X-Capture-Ms': frame.captureMs,
+          'X-Layout-Revision': frame.layoutRevision, 'X-Desktop-Width': frame.desktopWidth, 'X-Desktop-Height': frame.desktopHeight,
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
         });
+        if (frame.image.length) res.once('finish', () => { session.lastFrameSentAt = performance.now(); });
         return res.end(frame.image);
       }
       if (req.method === 'POST' && url.pathname === '/api/input') {
@@ -937,19 +1098,21 @@ export function createRemoteServer(options = {}) {
   server.keepAliveTimeout = 5_000;
   const prompt = options.approvalInput ? attachLocalApproval(state, options.approvalInput, options.approvalOutput || process.stdout) : null;
   server.remoteState = state;
+  server.refreshLayout = (force = false) => refreshLayout(force);
   server.initializeVideo = (configuration = {}) => videoFactory.initialize?.(configuration) || Promise.resolve(videoCapabilities);
   Object.defineProperty(server, 'videoReady', { get: () => server.initializeVideo() });
   server.shutdown = async () => {
     if (state.closed) return;
     state.closed = true;
     clearInterval(cleanupTimer);
+    if (layoutTimer) clearInterval(layoutTimer);
     for (const pair of state.pairRequests.values()) pair.status = 'expired';
     state.tokens.clear();
     for (const stream of [...videoStreams.values()]) stream.stop();
     videoFactory.close?.();
     prompt?.close();
     for (const job of captureQueue.splice(0)) {
-      pendingCaptures.delete(job.profileId);
+      pendingCaptures.delete(job.key);
       job.reject(closedCaptureError());
     }
     if (captureBridge !== bridge) captureBridge.close?.();
@@ -959,18 +1122,6 @@ export function createRemoteServer(options = {}) {
     bridge.close?.();
   };
   return server;
-}
-
-function getLocalUrls(port) {
-  const urls = [];
-  for (const [name, items] of Object.entries(os.networkInterfaces())) {
-    for (const item of items || []) {
-      if (item.family !== 'IPv4' || item.internal || item.address.startsWith('169.254.') || !isPrivateAddress(item.address)) continue;
-      urls.push({ preferred: /wi-?fi|wlan|ethernet|以太网|无线/i.test(name), url: `http://${item.address}:${port}` });
-    }
-  }
-  return [...new Map(urls.sort((a, b) => Number(b.preferred) - Number(a.preferred)).map((item) => [item.url, item])).values()]
-    .map((item) => item.url);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -983,7 +1134,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     let server;
     try {
       const dataDir = process.env.REMOTE_DATA_DIR || path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'NearRemote');
-      server = createRemoteServer({ bridge, captureBridge, trustStorePath: path.join(dataDir, 'trusted-devices.json'), identityPath: path.join(dataDir, 'server-id.json') });
+      server = createRemoteServer({ bridge, captureBridge,
+        layoutProvider: async () => (await bridge.send('dimensions')).data,
+        trustStorePath: path.join(dataDir, 'trusted-devices.json'), identityPath: path.join(dataDir, 'server-id.json') });
     } catch (error) {
       console.error(`无法启动服务：${error.message}`);
       bridge.close();
@@ -1018,7 +1171,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         console.log('\nNearRemote 已启动。请让 iPhone 与此电脑连接同一 Wi-Fi。');
         console.log(`配对码（10 分钟内有效）：${server.remoteState.code}`);
         console.log('在 iPhone Safari 中打开下列地址之一：');
-        for (const url of getLocalUrls(server.address().port)) console.log(`  ${url}`);
+        for (const url of localNetwork(server.address().port).urls) console.log(`  ${url}`);
         console.log(`屏幕预览已就绪（${server.remoteState.screen.width} × ${server.remoteState.screen.height}，预览 ${image.length.toLocaleString()} 字节）。`);
         console.log(video.available ? `视频加速已就绪：${video.capture} / ${video.encoder}，最高目标 ${video.maxFps} 帧。` : `视频加速：${video.reason || '不可用，使用兼容截图。'}`);
         const hostUrl = `http://localhost:${server.address().port}/host`;

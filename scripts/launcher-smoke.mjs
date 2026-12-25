@@ -56,7 +56,8 @@ async function waitStopped() {
 
 try {
   port = await freePort();
-  const extract = await run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `
+  const extract = await run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', String.raw`
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead(${quote(archive)})
 try {

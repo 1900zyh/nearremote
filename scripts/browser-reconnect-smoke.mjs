@@ -37,6 +37,66 @@ async function revealConnection(page) {
   await page.locator('#connection-panel').evaluate((panel) => { panel.open = true; });
 }
 
+async function verifyFirstConnection(base) {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  page.on('pageerror', (error) => errors.push(error.message));
+  const retry = page.locator('#retry-host-button');
+  const pair = page.locator('#pair-button');
+  const code = page.locator('#pair-code');
+  const name = page.locator('#device-name');
+  let available = false;
+  let checks = 0;
+  await page.route('**/api/status', (route) => {
+    checks++;
+    return available ? route.continue() : route.abort('failed');
+  });
+  for (const trigger of ['manual retry', 'online', 'foreground']) {
+    available = false;
+    checks = 0;
+    await page.goto(base);
+    await retry.waitFor({ state: 'visible' });
+    assert.equal(checks, 1, 'startup checks the host once');
+    assert.ok(await pair.isDisabled());
+    await code.fill('６５４３２１');
+    await name.fill('保留设备名');
+    available = true;
+    if (trigger === 'manual retry') await retry.click();
+    if (trigger === 'online') await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    if (trigger === 'foreground') {
+      await visible(page, true);
+      await visible(page, false);
+    }
+    await until(() => pair.isEnabled(), trigger);
+    assert.equal(checks, 2, 'one check per recovery, including simultaneous events');
+    assert.ok(await retry.isHidden());
+    assert.ok(await page.locator('#notice').isHidden(), 'successful retry clears the old error');
+    assert.equal(await code.inputValue(), '654321');
+    assert.equal(await name.inputValue(), '保留设备名');
+  }
+
+  const paste = (text) => code.evaluate((input, value) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', value);
+    return !input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  }, text);
+  for (const text of ['01234567', '654-321 7', 'abc123456', '12345']) {
+    assert.ok(await paste(text), 'invalid paste is stopped before native truncation');
+    assert.equal(await code.inputValue(), '654321', 'invalid paste preserves the previous code');
+    assert.ok(await page.locator('#pair-code-error').isVisible());
+  }
+  for (const text of ['012 345', '012-345', '０１２－３４５', ' ０ １ ２ ３ ４ ５ ']) {
+    assert.ok(await paste(text));
+    assert.equal(await code.inputValue(), '012345', 'formatted codes retain leading zeros');
+    assert.ok(await page.locator('#pair-code-error').isHidden());
+  }
+  assert.ok(await pair.isVisible(), 'pasting a valid code still requires explicit submission');
+  assert.equal(server.remoteState.pairRequests.size, 0);
+  await page.close();
+}
+
 try {
   const picture = await browser.newPage({ viewport: { width: 640, height: 360 } });
   await picture.setContent('<body style="background:#e5eee0;margin:0;padding:60px;font:28px sans-serif">NearRemote reconnection test</body>');
@@ -54,6 +114,7 @@ try {
     return `http://127.0.0.1:${server.address().port}`;
   };
   const base = await startServer();
+  await verifyFirstConnection(base);
   const createPage = async (context) => {
     const page = await context.newPage();
     page.on('pageerror', (error) => errors.push(error.message));
@@ -95,12 +156,17 @@ try {
   await revealConnection(phone);
   await phone.locator('#disconnect-button').click();
   await pause(1000);
+  assert.ok(await phone.locator('#disconnect-button').isHidden());
+  assert.ok(await phone.locator('#reconnect-button').isVisible());
+  assert.ok(await phone.locator('#forget-device-button').isVisible(), 'saved authorization can still be revoked');
   assert.ok(await phone.evaluate(() => localStorage.getItem('nearremote.session')), 'ordinary disconnect keeps the trusted credential');
   assert.equal(JSON.parse(await fs.readFile(trustStorePath, 'utf8')).devices.length, 2, 'ordinary disconnect does not revoke either device');
   await visible(phone, true);
   await visible(phone, false);
   await pause(800);
   assert.equal(await isActive(phone), false, 'intentional disconnect remains stopped');
+  assert.ok(await phone.locator('#resume-button').isHidden(), 'returning to a disconnected tab does not enter pause mode');
+  assert.match(await phone.locator('#status-label').textContent(), /已断开/);
   await phone.reload();
   await until(() => isActive(phone), 'opening the remembered page reconnects automatically');
 
@@ -121,9 +187,23 @@ try {
   await phone.reload();
   await pause(1500);
   assert.equal(await isActive(phone), false, 'disabled automatic reconnection stays disabled after reload');
+  assert.ok(await phone.locator('#disconnect-button').isHidden());
+  assert.ok(await phone.locator('#retry-host-button').isHidden());
+  assert.doesNotMatch(await phone.locator('#saved-session').textContent(), /自动连接/);
+  await visible(phone, true);
+  await visible(phone, false);
+  assert.ok(await phone.locator('#resume-button').isHidden());
   assert.ok(await phone.evaluate(() => localStorage.getItem('nearremote.session')));
   await phone.locator('#reconnect-button').click();
   await until(() => isActive(phone), 'saved approval can still connect manually');
+  assert.doesNotMatch(await phone.locator('#notice').textContent(), /自动连接/);
+  await phone.evaluate(() => window.dispatchEvent(new Event('offline')));
+  assert.ok(await phone.locator('#reconnect-button').isVisible(), 'manual recovery is visible after network loss');
+  assert.match(await phone.locator('#status-label').textContent(), /手动/);
+  await phone.evaluate(() => window.dispatchEvent(new Event('online')));
+  assert.equal(await isActive(phone), false, 'coming online respects auto-connect opt-out');
+  await phone.locator('#reconnect-button').click();
+  await until(() => isActive(phone), 'manual recovery after network loss');
   await revealConnection(phone);
   await phone.locator('#auto-reconnect').check();
   await phone.locator('#forget-device-button').click();
@@ -131,7 +211,7 @@ try {
   assert.equal(await phone.evaluate(() => localStorage.getItem('nearremote.session')), null);
   assert.equal(JSON.parse(await fs.readFile(trustStorePath, 'utf8')).devices.length, 1, 'forget revokes only this device');
   assert.deepEqual(errors, []);
-  console.log('Passed: two remembered devices recover after host restart and foreground return; manual pause/disconnect and auto-connect opt-out are respected; explicit forget revokes one device; no old input is replayed.');
+  console.log('Passed: first detection recovery, formatted pairing codes, two-device restart and foreground recovery, manual pause/disconnect, auto-connect opt-out, revocation and no input replay.');
 } finally {
   await Promise.all(contexts.map((context) => context.close()));
   await browser.close();

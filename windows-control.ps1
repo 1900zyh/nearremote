@@ -71,6 +71,27 @@ public static class NearRemoteWin32
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr deviceContext, ref RECT bounds, IntPtr data);
+
+    public sealed class DisplayState
+    {
+        public int index { get; set; }
+        public int x { get; set; }
+        public int y { get; set; }
+        public int width { get; set; }
+        public int height { get; set; }
+        public bool primary { get; set; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct POINT
     {
         public int X;
@@ -104,6 +125,12 @@ public static class NearRemoteWin32
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDisplayMonitors(IntPtr deviceContext, IntPtr clippingRectangle, MonitorEnumProc callback, IntPtr data);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", SetLastError = true)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO information);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetCursorInfo(ref CURSORINFO cursorInfo);
@@ -148,6 +175,44 @@ public static class NearRemoteWin32
         int height = GetSystemMetrics(79);
         if (width <= 0 || height <= 0) throw new InvalidOperationException("Could not read Windows desktop dimensions");
         return new[] { left, top, width, height };
+    }
+
+    public static DisplayState[] ReadDisplays(int desktopLeft, int desktopTop)
+    {
+        var displays = new List<DisplayState>();
+        bool monitorReadFailed = false;
+        // Query Windows for each request rather than relying on the cached
+        // Screen.AllScreens collection in a PowerShell process with no UI loop.
+        MonitorEnumProc callback = delegate(IntPtr monitor, IntPtr deviceContext, ref RECT unusedBounds, IntPtr data)
+        {
+            MONITORINFO information = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!GetMonitorInfo(monitor, ref information))
+            {
+                monitorReadFailed = true;
+                return false;
+            }
+            int width = information.rcMonitor.Right - information.rcMonitor.Left;
+            int height = information.rcMonitor.Bottom - information.rcMonitor.Top;
+            if (width <= 0 || height <= 0)
+            {
+                monitorReadFailed = true;
+                return false;
+            }
+            displays.Add(new DisplayState {
+                index = displays.Count,
+                x = information.rcMonitor.Left - desktopLeft,
+                y = information.rcMonitor.Top - desktopTop,
+                width = width,
+                height = height,
+                primary = (information.dwFlags & 1) != 0
+            });
+            return true;
+        };
+        bool enumerated = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero);
+        GC.KeepAlive(callback);
+        if (!enumerated || monitorReadFailed || displays.Count == 0)
+            throw new InvalidOperationException("Could not read the current Windows monitor layout");
+        return displays.ToArray();
     }
 
     public static CursorState ReadCursor()
@@ -324,14 +389,41 @@ public static class NearRemoteWin32
     public static void TypeText(string text)
     {
         if (text == null || text.Length > 2000) throw new ArgumentException("Invalid text length");
-        foreach (char character in text)
+        foreach (char character in text.Replace("\r\n", "\n").Replace('\r', '\n'))
         {
+            if (character == '\n') { Key(0x0D); continue; }
+            if (character == '\t') { Key(0x09); continue; }
             INPUT down = new INPUT { type = INPUT_KEYBOARD };
             down.U.ki = new KEYBDINPUT { wScan = character, dwFlags = KEYEVENTF_UNICODE, dwExtraInfo = IntPtr.Zero };
             INPUT up = new INPUT { type = INPUT_KEYBOARD };
             up.U.ki = new KEYBDINPUT { wScan = character, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo = IntPtr.Zero };
             if (SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(INPUT))) != 2) throw new InvalidOperationException("Windows rejected Unicode text input");
         }
+    }
+
+    public static void EditText(int moveBefore, int deleteBefore, string text, int moveAfter)
+    {
+        if (moveBefore < 0 || moveBefore > 2000 || deleteBefore < 0 || deleteBefore > 2000
+            || moveAfter < 0 || moveAfter > 2000 || moveBefore + deleteBefore + moveAfter > 4000)
+            throw new ArgumentException("Invalid text edit range");
+        if (text == null || text.Length > 2000) throw new ArgumentException("Invalid text length");
+        for (int index = 0; index < text.Length; index++)
+        {
+            char character = text[index];
+            if ((character < 0x20 && character != '\r' && character != '\n' && character != '\t') || character == 0x7F)
+                throw new ArgumentException("Unsupported text control character");
+            if (Char.IsHighSurrogate(character))
+            {
+                if (++index >= text.Length || !Char.IsLowSurrogate(text[index])) throw new ArgumentException("Invalid Unicode text");
+            }
+            else if (Char.IsLowSurrogate(character)) throw new ArgumentException("Invalid Unicode text");
+        }
+        // The server queues this entire edit as one command. Other devices'
+        // input cannot interleave between its movement, deletion and insertion.
+        for (int index = 0; index < moveBefore; index++) Key(0x25);
+        for (int index = 0; index < deleteBefore; index++) Key(0x08);
+        TypeText(text);
+        for (int index = 0; index < moveAfter; index++) Key(0x27);
     }
 
     public static void ReleaseButtons()
@@ -343,7 +435,6 @@ public static class NearRemoteWin32
 '@
 
 Add-Type -TypeDefinition $nativeSource -ReferencedAssemblies 'System.Drawing'
-Add-Type -AssemblyName 'System.Windows.Forms'
 
 try {
 :requests while ($null -ne ($line = [Console]::ReadLine())) {
@@ -355,12 +446,7 @@ try {
     switch ($request.action) {
       'dimensions' {
         $bounds = [NearRemoteWin32]::ScreenBounds()
-        $displays = @()
-        $displayIndex = 0
-        foreach ($display in [System.Windows.Forms.Screen]::AllScreens) {
-          $displays += @{ index = $displayIndex; x = $display.Bounds.X - $bounds[0]; y = $display.Bounds.Y - $bounds[1]; width = $display.Bounds.Width; height = $display.Bounds.Height; primary = $display.Primary }
-          $displayIndex++
-        }
+        $displays = @([NearRemoteWin32]::ReadDisplays($bounds[0], $bounds[1]))
         $data = @{ width = $bounds[2]; height = $bounds[3]; displays = $displays }
       }
       'cursor' { $data = [NearRemoteWin32]::ReadCursor() }
@@ -382,6 +468,7 @@ try {
       'click' { [NearRemoteWin32]::Click([string]$request.button, [double]$request.x, [double]$request.y); $data = $true }
       'scroll' { [NearRemoteWin32]::Scroll([double]$request.deltaX, [double]$request.deltaY); $data = $true }
       'text' { [NearRemoteWin32]::TypeText([string]$request.text); $data = $true }
+      'text-edit' { [NearRemoteWin32]::EditText([int]$request.moveBefore, [int]$request.deleteBefore, [string]$request.text, [int]$request.moveAfter); $data = $true }
       'key' { [NearRemoteWin32]::PressKey([string]$request.key); $data = $true }
       default { throw 'Unsupported Windows control operation' }
     }

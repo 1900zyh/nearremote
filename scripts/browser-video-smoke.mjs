@@ -25,6 +25,7 @@ const desktopSize = tabletMode ? { width: 3840, height: 1200, displays: [
   { index: 0, x: 0, y: 0, width: 1920, height: 1200, primary: true },
   { index: 1, x: 1920, y: 0, width: 1920, height: 1080, primary: false },
 ] } : sourceSize;
+let currentDesktop = desktopSize;
 let mockCursor = { x: tabletMode ? 0.25 : 0.5, y: 0.5, visible: true, leftDown: false, rightDown: false, shape: 'arrow' };
 const calls = [];
 const encoders = new Set();
@@ -44,11 +45,46 @@ async function until(check, name, timeout = 15_000) {
   throw new Error(`Timed out: ${name}`);
 }
 
-const videoFactory = ({ fps = 60 }) => {
+async function blockAutoplay(page) {
+  await page.locator('#screen-video').evaluate((video) => {
+    // Both the initial play() and the retry on loadeddata require a gesture.
+    video.autoplay = false;
+    video.play = async () => { throw new DOMException('A gesture is required', 'NotAllowedError'); };
+  });
+}
+
+async function checkManualPlayback(page, gesture) {
+  const video = page.locator('#screen-video');
+  const playButton = page.locator('#video-play-button');
+  await until(() => video.evaluate((element) => !element.hidden && element.videoWidth > 0 && element.paused), 'paused first frame');
+  await playButton.waitFor({ state: 'visible' });
+  await video.evaluate((element) => { delete element.play; });
+
+  const before = calls.length;
+  const pointerInputs = () => calls.slice(before).filter((call) => ['pointer', 'click', 'button'].includes(call.action));
+  await playButton[gesture]();
+  await until(() => pointerInputs().length || video.evaluate((element) => !element.paused && element.currentTime > 0), 'manual H.264 playback');
+  assert.deepEqual(pointerInputs(), [], 'the playback button must not send remote mouse input');
+  await playButton.waitFor({ state: 'hidden' });
+  await video.evaluate((element) => { element.autoplay = true; });
+
+  // Tap the same area after the overlay disappears. Only this gesture should reach the desktop.
+  const surface = page.locator('#screen-surface');
+  const box = await surface.boundingBox();
+  await surface[gesture]({ position: { x: box.width / 2, y: box.height / 2 } });
+  await until(() => pointerInputs().some((call) => call.action === 'click'), 'video desktop click');
+  const inputs = pointerInputs();
+  assert.deepEqual(inputs.map((call) => call.action), ['pointer', 'click'], 'one desktop action after local playback');
+  const click = inputs[1];
+  assert.ok(Math.abs(click.x - (tabletMode ? 0.25 : 0.5)) < 0.03 && Math.abs(click.y - 0.5) < 0.03);
+}
+
+const videoFactory = ({ fps = 60, screen }) => {
   encodedFrameRates.push(fps);
+  const captureSize = tabletMode && screen?.width === 1920 ? { width: 1280, height: 800 } : sourceSize;
   const child = spawn(ffmpeg, [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-re',
-    '-f', 'lavfi', '-i', `testsrc2=size=${sourceSize.width}x${sourceSize.height}:rate=${fps}`,
+    '-f', 'lavfi', '-i', `testsrc2=size=${captureSize.width}x${captureSize.height}:rate=${fps}`,
     '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
     '-profile:v', 'baseline', '-level:v', '4.2', '-pix_fmt', 'yuv420p',
     '-g', '30', '-bf', '0', '-b:v', '6M',
@@ -62,7 +98,7 @@ const videoFactory = ({ fps = 60 }) => {
   child.once('exit', () => encoders.delete(child));
   let closed = false;
   return {
-    stdout: child.stdout, codec: 'avc1.42C02A', ...sourceSize,
+    stdout: child.stdout, codec: 'avc1.42C02A', ...captureSize,
     stop() { if (!closed) { closed = true; stopped++; child.kill(); } },
   };
 };
@@ -76,7 +112,7 @@ try {
   const jpeg = await sourcePage.screenshot({ type: 'jpeg' });
   await sourcePage.close();
   server = createRemoteServer({
-    screen: desktopSize, deviceName: '60 帧视频测试电脑',
+    screen: desktopSize, ...(tabletMode ? { layoutProvider: async () => currentDesktop } : {}), deviceName: `${targetFps} 帧视频测试电脑`,
     addresses: new Set(['127.0.0.1']), pairCode: '654321',
     bridge: { async send(action, data) {
       if (action === 'screen') { frames++; return { data: jpeg.toString('base64') }; }
@@ -109,8 +145,9 @@ try {
   await page.locator('#pair-button').click();
   await until(() => server.remoteState.pairRequests.size === 1, 'pairing');
   const request = [...server.remoteState.pairRequests.values()][0];
+  await blockAutoplay(page);
   assert.equal(server.remoteState.decide(request.requestId, 'approve'), true);
-  await until(() => page.locator('#screen-video').evaluate((video) => !video.hidden && video.videoWidth > 0 && !video.paused), 'H.264 media playback');
+  await checkManualPlayback(page, 'tap');
   assert.equal(encodedFrameRates[0], targetFps, 'the chosen target must reach the video encoder without being capped to 60');
   await until(() => page.locator('#frame-info').textContent().then((text) => parseFloat(text) >= targetFps * 0.75), 'actual rendered frame rate near the requested target');
   await pause(3500);
@@ -122,12 +159,6 @@ try {
   await page.screenshot({ path: path.join(output, `phone-${targetFps}fps-video.png`), fullPage: true });
   assert.equal(frames, 0, 'continuous video should not fall back to repeated JPEG requests');
 
-  const surface = page.locator('#screen-surface');
-  const box = await surface.boundingBox();
-  await surface.tap({ position: { x: box.width / 2, y: box.height / 2 } });
-  await until(() => calls.some((call) => call.action === 'click'), 'video desktop click');
-  const click = calls.find((call) => call.action === 'click');
-  assert.ok(Math.abs(click.x - (tabletMode ? 0.25 : 0.5)) < 0.03 && Math.abs(click.y - 0.5) < 0.03);
   if (tabletMode) {
     const encoderCount = started;
     await page.locator('#display-select').selectOption('display:1');
@@ -136,14 +167,32 @@ try {
     await pause(1000);
     assert.equal(started, encoderCount, 'screen selection and zoom must preserve the running video encoder');
     assert.equal(await page.locator('#screen-video').isVisible(), true);
-    assert.ok(Number.parseFloat(await page.locator('#frame-info').textContent()) > 40, 'tablet crop and zoom should retain accelerated playback');
+    const croppedFps = Number.parseFloat(await page.locator('#frame-info').textContent());
+    assert.ok(croppedFps > targetFps * 2 / 3, 'tablet crop and zoom should retain accelerated playback');
     await page.locator('#zoom-reset').click();
     await page.locator('#display-select').selectOption('auto');
+    const previousStreams = started;
+    currentDesktop = { width: 1920, height: 1200, displays: [desktopSize.displays[0]] };
+    await server.refreshLayout(true);
+    await until(() => page.locator('#screen-video').evaluate((video) => !video.hidden && video.videoWidth === 1280 && video.videoHeight === 800 && !video.paused), 'accelerated video rebuilds after disabling the secondary display');
+    await until(() => page.locator('#display-select option').count().then((count) => count === 3), 'tablet receives current primary-only layout');
+    assert.ok(started > previousStreams, 'a new source replaces the obsolete dual-screen encoder');
+    const wholePrimary = await page.locator('#screen-video').evaluate((video) => {
+      const surface = document.getElementById('screen-surface').getBoundingClientRect();
+      const image = video.getBoundingClientRect();
+      return { width: image.width, surfaceWidth: surface.width, ratio: image.width / image.height, clip: getComputedStyle(video).clipPath };
+    });
+    assert.ok(wholePrimary.width <= wholePrimary.surfaceWidth + 2 && Math.abs(wholePrimary.ratio - 1.6) < 0.005, 'single-monitor H.264 must not be clipped using the previous double width');
+    assert.equal(server.remoteState.tokens.size, 1, 'topology changes retain the device approval');
+    currentDesktop = desktopSize;
+    await server.refreshLayout(true);
+    await until(() => page.locator('#screen-video').evaluate((video) => !video.hidden && video.videoWidth === 1920 && video.videoHeight === 600 && !video.paused), 'accelerated video restores the dual-screen source');
   }
   await page.locator('#pause-button').click();
   await until(() => stopped >= 1 && encoders.size === 0, 'pause stops the video encoder');
+  await blockAutoplay(page);
   await page.locator('#resume-button').click();
-  await until(() => page.locator('#screen-video').evaluate((video) => !video.hidden && video.videoWidth > 0 && !video.paused), 'video resumes');
+  await checkManualPlayback(page, 'click');
   const settings = page.locator('#display-settings');
   await settings.locator('summary').click();
   await page.locator('#transport-select').selectOption('jpeg');
@@ -156,7 +205,7 @@ try {
   await until(() => encoders.size === 0, 'revocation terminates video');
   await until(() => page.locator('#pair-button').isVisible(), 'revoked controller returns to pairing');
   assert.deepEqual(errors, [], 'no browser or CSP errors');
-  console.log(JSON.stringify({ result: 'passed', requestedFps: targetFps, encodedFrameRates, actualBrowserVideo: metrics, encodersStarted: started, encodersStopped: stopped, checks: 'H.264 playback, actual FPS, bounded live buffer, input mapping, pause/resume, mode switches, revocation cleanup' }, null, 2));
+  console.log(JSON.stringify({ result: 'passed', requestedFps: targetFps, encodedFrameRates, actualBrowserVideo: metrics, encodersStarted: started, encodersStopped: stopped, checks: 'H.264 playback, local play button tap/click isolation, actual FPS, bounded live buffer, input mapping, pause/resume, mode switches, revocation cleanup' }, null, 2));
   await context.close();
 } finally {
   await browser.close();

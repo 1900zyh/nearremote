@@ -9,6 +9,13 @@ import test from 'node:test';
 import { createRemoteServer, SCREEN_PROFILES } from './server.js';
 
 const wait = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
+const dualScreenLayout = () => ({ width: 3840, height: 1200, displays: [
+  { index: 0, x: 0, y: 0, width: 1920, height: 1200, primary: true },
+  { index: 1, x: 1920, y: 0, width: 1920, height: 1080, primary: false },
+] });
+const singleScreenLayout = () => ({ width: 1920, height: 1200, displays: [
+  { index: 0, x: 0, y: 0, width: 1920, height: 1200, primary: true },
+] });
 
 async function setup(t, options = {}) {
   const approvalInput = new PassThrough();
@@ -81,6 +88,186 @@ async function requestPair(base, data = {}) {
   });
 }
 
+test('desktop topology refresh replaces stale dual-screen metadata and leaves approved devices intact', async (t) => {
+  let current = dualScreenLayout();
+  const configurations = [];
+  const videoFactory = () => { throw new Error('No stream requested'); };
+  videoFactory.available = false;
+  videoFactory.initialize = async (configuration) => { configurations.push(configuration); };
+  const { base, server, approvalInput } = await setup(t, {
+    screen: current, layoutProvider: async () => current, layoutCacheMs: 0, layoutIntervalMs: 60_000, videoFactory,
+  });
+  const token = await pair(base, server, approvalInput);
+  const before = await fetch(`${base}/api/status`).then((response) => response.json());
+  assert.equal(before.layoutRevision, 1);
+  current = singleScreenLayout();
+  const after = await fetch(`${base}/api/status`).then((response) => response.json());
+  assert.equal(after.layoutRevision, 2);
+  assert.deepEqual(after.screen, current);
+  assert.equal(server.remoteState.tokens.has(token), true, 'display changes must not revoke device authorization');
+  assert.deepEqual(configurations.at(-1), { screen: current, displays: current.displays });
+  const frame = await fetch(`${base}/api/screen.jpg?profile=native`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(frame.status, 200);
+  assert.equal(frame.headers.get('x-desktop-width'), '1920');
+  assert.equal(frame.headers.get('x-desktop-height'), '1200');
+  assert.equal(frame.headers.get('x-layout-revision'), '2');
+  assert.equal(frame.headers.get('x-frame-width'), '1920');
+});
+
+test('the layout watcher detects monitor removal without a new browser request and stops with the server', async (t) => {
+  let current = dualScreenLayout();
+  let reads = 0;
+  const { server } = await setup(t, {
+    screen: current, layoutProvider: async () => { reads++; return current; }, layoutCacheMs: 0, layoutIntervalMs: 20,
+  });
+  current = singleScreenLayout();
+  for (let attempt = 0; attempt < 50 && server.remoteState.layoutRevision === 1; attempt++) await wait();
+  assert.equal(server.remoteState.layoutRevision, 2);
+  assert.deepEqual(server.remoteState.screen, current);
+  await server.shutdown();
+  const completed = reads;
+  await wait(70);
+  assert.equal(reads, completed, 'shutdown must cancel future native topology polling');
+});
+
+test('an old in-flight screenshot is discarded and recaptured after the monitor layout changes', async (t) => {
+  let current = dualScreenLayout();
+  let releaseOldCapture;
+  let oldCaptureStarted = false;
+  let captures = 0;
+  const { base, server, approvalInput } = await setup(t, {
+    screen: current, layoutProvider: async () => current, layoutCacheMs: 0, layoutIntervalMs: 60_000,
+    bridge: { async send(action) {
+      if (action !== 'screen') return { data: true };
+      captures++;
+      if (captures === 1) {
+        oldCaptureStarted = true;
+        await new Promise((resolve) => { releaseOldCapture = resolve; });
+        return { data: Buffer.from('old dual desktop').toString('base64') };
+      }
+      return { data: Buffer.from('new complete primary desktop').toString('base64') };
+    }, close() {} },
+  });
+  const token = await pair(base, server, approvalInput);
+  const frameRequest = fetch(`${base}/api/screen.jpg?profile=native`, { headers: { authorization: `Bearer ${token}` } });
+  for (let attempt = 0; attempt < 50 && !oldCaptureStarted; attempt++) await wait();
+  assert.equal(oldCaptureStarted, true);
+  current = singleScreenLayout();
+  await server.refreshLayout(true);
+  releaseOldCapture();
+  const response = await frameRequest;
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'new complete primary desktop');
+  assert.equal(response.headers.get('x-layout-revision'), '2');
+  assert.equal(response.headers.get('x-desktop-width'), '1920');
+  assert.equal(captures, 2);
+});
+
+test('layout reads are shared and cached while invalid or failed samples preserve the last valid desktop', async (t) => {
+  let reads = 0;
+  let current = dualScreenLayout();
+  let fail = false;
+  const { base, server } = await setup(t, {
+    screen: current, layoutIntervalMs: 60_000,
+    layoutProvider: async () => { reads++; await wait(20); if (fail) throw new Error('Temporary display transition'); return current; },
+  });
+  assert.equal(reads, 1, 'setup status must sample the layout once');
+  const responses = await Promise.all(Array.from({ length: 8 }, () => fetch(`${base}/api/status`).then((response) => response.json())));
+  assert.equal(reads, 1, 'frequent endpoint requests must not repeatedly query the native desktop');
+  responses.forEach((response) => assert.deepEqual(response.screen, dualScreenLayout()));
+  fail = true;
+  await server.refreshLayout(true);
+  assert.deepEqual(server.remoteState.screen, dualScreenLayout());
+  fail = false;
+  current = { ...singleScreenLayout(), width: 0 };
+  await server.refreshLayout(true);
+  assert.deepEqual(server.remoteState.screen, dualScreenLayout());
+  assert.equal(server.remoteState.layoutRevision, 1);
+});
+
+test('input queued against an obsolete desktop is rejected instead of being replayed on the new monitor', async (t) => {
+  let current = dualScreenLayout();
+  let releaseFirstInput;
+  let firstInputStarted = false;
+  const commands = [];
+  const { base, server, approvalInput } = await setup(t, {
+    screen: current, layoutProvider: async () => current, layoutCacheMs: 0, layoutIntervalMs: 60_000,
+    bridge: { async send(action, data) {
+      commands.push({ action, ...data });
+      if (!firstInputStarted) {
+        firstInputStarted = true;
+        await new Promise((resolve) => { releaseFirstInput = resolve; });
+      }
+      return { data: true };
+    }, close() {} },
+  });
+  const token = await pair(base, server, approvalInput);
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const input = (command) => fetch(`${base}/api/input`, { method: 'POST', headers, body: JSON.stringify(command) });
+  const first = input({ action: 'key', key: 'TAB' });
+  for (let attempt = 0; attempt < 50 && !firstInputStarted; attempt++) await wait();
+  const queued = input({ action: 'pointer', x: 0.8, y: 0.5 });
+  await wait(40);
+  current = singleScreenLayout();
+  await server.refreshLayout(true);
+  releaseFirstInput();
+  assert.equal((await first).status, 200);
+  assert.equal((await queued).status, 409);
+  assert.equal(commands.some((command) => command.action === 'pointer'), false);
+});
+
+test('cursor samples taken during a display transition are not cached in the new coordinate system', async (t) => {
+  let current = dualScreenLayout();
+  let releaseCursor;
+  let entered = false;
+  const { base, server, approvalInput } = await setup(t, {
+    screen: current, layoutProvider: async () => current, layoutCacheMs: 0, layoutIntervalMs: 60_000,
+    cursorBridge: { async send() { entered = true; await new Promise((resolve) => { releaseCursor = resolve; }); return { data: { x: 0.8, y: 0.5, visible: true, leftDown: false, rightDown: false, shape: 'arrow' } }; }, close() {} },
+  });
+  const token = await pair(base, server, approvalInput);
+  const request = fetch(`${base}/api/cursor`, { headers: { authorization: `Bearer ${token}` } });
+  for (let attempt = 0; attempt < 50 && !entered; attempt++) await wait();
+  assert.equal(entered, true);
+  current = singleScreenLayout();
+  await server.refreshLayout(true);
+  releaseCursor();
+  const response = await request;
+  assert.equal(response.status, 503);
+  assert.ok(!Object.hasOwn(await response.json(), 'cursor'));
+});
+
+test('monitor layout changes stop obsolete video and update the replacement without restarting device approval', async (t) => {
+  let current = dualScreenLayout();
+  const sources = [];
+  const videoFactory = ({ screen }) => {
+    const source = { stdout: new PassThrough(), stopped: false, codec: 'avc1.42C02A', width: screen.width, height: screen.height,
+      stop() { this.stopped = true; this.stdout.destroy(); } };
+    sources.push(source);
+    return source;
+  };
+  videoFactory.available = true;
+  videoFactory.initialize = async () => {};
+  const { base, server, approvalInput } = await setup(t, {
+    screen: current, layoutProvider: async () => current, layoutCacheMs: 0, layoutIntervalMs: 60_000, videoFactory,
+  });
+  const token = await pair(base, server, approvalInput);
+  const headers = { authorization: `Bearer ${token}` };
+  const first = await fetch(`${base}/api/video.mp4?profile=native&fps=90`, { headers });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-layout-revision'), '1');
+  current = singleScreenLayout();
+  await server.refreshLayout(true);
+  assert.equal(sources[0].stopped, true);
+  await first.body.cancel().catch(() => {});
+  const second = await fetch(`${base}/api/video.mp4?profile=native&fps=90`, { headers });
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('x-video-width'), '1920');
+  assert.equal(second.headers.get('x-desktop-width'), '1920');
+  assert.equal(second.headers.get('x-layout-revision'), '2');
+  assert.equal(server.remoteState.tokens.size, 1);
+  await second.body.cancel();
+});
+
 async function approvePair(base, server, data = {}) {
   const response = await requestPair(base, data);
   assert.equal(response.status, 202);
@@ -108,7 +295,156 @@ async function hostState(base) {
   return fetch(`${base}/api/host/state`, { headers: await hostHeaders(base) }).then((response) => response.json());
 }
 
+const lanAddress = (address) => ({ address, family: 'IPv4', internal: false });
+
+function statusForHost(base, address) {
+  const target = new URL('/api/status', base);
+  return new Promise((resolve, reject) => {
+    const request = http.get(target, { headers: { host: `${address}:${target.port}` } }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.once('error', reject);
+  });
+}
+
+test('host lists unique private IPv4 addresses in adapter priority order without publishing adapter names', async (t) => {
+  const { base } = await setup(t, {
+    addresses: undefined,
+    networkInterfaces: () => ({
+      'vEthernet (Default Switch)': [lanAddress('172.20.0.1')],
+      'VMware Network Adapter VMnet8': [lanAddress('192.168.88.1'), lanAddress('192.168.0.2')],
+      WSL: [lanAddress('172.17.0.1')],
+      'USB Adapter': [lanAddress('10.0.0.3')],
+      '以太网 2': [lanAddress('192.168.0.4')],
+      'Wi-Fi': [lanAddress('192.168.0.2'), lanAddress('192.168.0.2')],
+      WLAN: [lanAddress('10.0.0.5')],
+      Ignored: [lanAddress('169.254.1.2'), lanAddress('203.0.113.1'), lanAddress('127.0.0.1'),
+        { ...lanAddress('10.0.0.9'), internal: true }, { family: 'IPv6', address: '::1' }],
+    }),
+  });
+  const state = await hostState(base);
+  const url = (address) => `http://${address}:${new URL(base).port}`;
+  assert.deepEqual(state.interfaces, [
+    { name: 'Wi-Fi', kind: 'wifi', url: url('192.168.0.2') },
+    { name: 'WLAN', kind: 'wifi', url: url('10.0.0.5') },
+    { name: '以太网 2', kind: 'ethernet', url: url('192.168.0.4') },
+    { name: 'USB Adapter', kind: 'other', url: url('10.0.0.3') },
+    { name: 'vEthernet (Default Switch)', kind: 'virtual', url: url('172.20.0.1') },
+    { name: 'VMware Network Adapter VMnet8', kind: 'virtual', url: url('192.168.88.1') },
+    { name: 'WSL', kind: 'virtual', url: url('172.17.0.1') },
+  ]);
+  assert.deepEqual(state.urls, state.interfaces.map((item) => item.url));
+  const status = await fetch(`${base}/api/status`).then((response) => response.json());
+  assert.deepEqual(status.urls, state.urls);
+  assert.equal(Object.hasOwn(status, 'interfaces'), false);
+});
+
+test('a network switch updates advertised addresses and accepted hosts together, including disconnect and recovery', async (t) => {
+  let current = { WLAN: [lanAddress('192.168.1.10')] };
+  const { base } = await setup(t, {
+    addresses: undefined, networkCacheMs: 0,
+    networkInterfaces: () => {
+      if (current === null) throw new Error('Adapter enumeration temporarily unavailable');
+      return current;
+    },
+  });
+  const port = new URL(base).port;
+  assert.equal(await statusForHost(base, '192.168.1.10'), 200);
+  current = { Ethernet: [lanAddress('10.2.1.15')] };
+  assert.deepEqual((await hostState(base)).urls, [`http://10.2.1.15:${port}`]);
+  assert.equal(await statusForHost(base, '192.168.1.10'), 421);
+  assert.equal(await statusForHost(base, '10.2.1.15'), 200);
+  current = {};
+  assert.deepEqual((await hostState(base)).interfaces, []);
+  assert.equal(await statusForHost(base, '10.2.1.15'), 421);
+  current = null;
+  assert.deepEqual((await hostState(base)).urls, []);
+  assert.equal(await statusForHost(base, 'localhost'), 200);
+  current = { '无线局域网': [lanAddress('192.168.3.12')] };
+  assert.equal(await statusForHost(base, '192.168.3.12'), 200);
+  assert.deepEqual((await hostState(base)).interfaces, [
+    { name: '无线局域网', kind: 'wifi', url: `http://192.168.3.12:${port}` },
+  ]);
+});
+
+test('high-frequency requests share the network snapshot and preserve explicit host restrictions', async (t) => {
+  let reads = 0;
+  const { base, server } = await setup(t, {
+    networkCacheMs: 60_000,
+    networkInterfaces: () => { reads++; return { WiFi: [lanAddress('192.168.42.1')] }; },
+    cursorBridge: { async send() { return { data: cursorState() }; } },
+  });
+  const { token } = await approvePair(base, server);
+  const headers = { authorization: `Bearer ${token}` };
+  const responses = await Promise.all(['/api/cursor', '/api/screen.jpg', '/api/status', '/api/cursor'].map(
+    (path) => fetch(base + path, { headers }),
+  ));
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    await response.arrayBuffer();
+  }
+  assert.equal(await statusForHost(base, '192.168.42.1'), 421, 'explicit addresses must stay authoritative');
+  assert.equal(reads, 1);
+});
+
 const cursorState = (overrides = {}) => ({ x: 0.25, y: 0.75, visible: true, leftDown: false, rightDown: false, shape: 'arrow', ...overrides });
+
+test('viewing follows successful JPEG transfers per device and expires despite status and cursor polling', async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  let captureAvailable = false;
+  const { base, server } = await setup(t, {
+    captureBridge: { async send() {
+      if (!captureAvailable) throw new Error('No frame');
+      return { data: Buffer.from('jpeg-test').toString('base64') };
+    } },
+    cursorBridge: { async send() { return { data: cursorState() }; } },
+  });
+  const { token } = await approvePair(base, server, { name: 'Viewing phone' });
+  await approvePair(base, server, { name: 'Idle tablet' });
+  const headers = { authorization: `Bearer ${token}` };
+  const viewers = async () => (await hostState(base)).sessions.map((session) => session.viewing);
+  assert.deepEqual(await viewers(), [false, false], 'approval alone does not send a frame');
+  assert.equal((await fetch(base + '/api/screen.jpg', { headers })).status, 500);
+  assert.deepEqual(await viewers(), [false, false]);
+  captureAvailable = true;
+  const image = await fetch(base + '/api/screen.jpg', { headers });
+  assert.equal(await image.text(), 'jpeg-test');
+  assert.deepEqual(await viewers(), [true, false]);
+  await fetch(base + '/api/release', { method: 'POST', headers });
+  now += 3001;
+  assert.equal((await fetch(base + '/api/status')).status, 200);
+  assert.equal((await fetch(base + '/api/cursor', { headers })).status, 200);
+  assert.deepEqual(await viewers(), [false, false]);
+  assert.equal((await hostState(base)).sessions[0].connected, true, 'the authorization stays active while idle');
+});
+
+test('viewing requires video payload bytes and expires on a stalled or ended H.264 stream', async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const stdout = new PassThrough();
+  const { base, server } = await setup(t, { videoFactory: () => ({ stdout, stop() { stdout.destroy(); } }) });
+  const { token } = await approvePair(base, server);
+  const headers = { authorization: `Bearer ${token}` };
+  const viewing = async () => (await hostState(base)).sessions[0].viewing;
+  const response = await fetch(base + '/api/video.mp4', { headers });
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  assert.equal(await viewing(), false, 'response headers are not a picture');
+  stdout.write(Buffer.from('fragment'));
+  assert.equal((await reader.read()).value.length, 8);
+  assert.equal(await viewing(), true);
+  now += 3001;
+  assert.equal(await viewing(), false, 'an open stream can stall');
+  stdout.write(Buffer.from('next'));
+  assert.equal((await reader.read()).value.length, 4);
+  assert.equal(await viewing(), true);
+  stdout.end();
+  assert.equal((await reader.read()).done, true);
+  now += 3001;
+  assert.equal(await viewing(), false);
+});
 
 test('real cursor state is available only to approved bearer sessions and stays out of public status', async (t) => {
   let samples = 0;
@@ -257,6 +593,106 @@ test('remote input is authenticated and strictly validates target coordinates an
   assert.equal(calls.filter((call) => call.action === 'pointer').length, 1, 'invalid instructions must not reach the native bridge');
 });
 
+test('live text edits require approval and validate editing work, Unicode and control characters', async (t) => {
+  const { base, server, approvalInput, calls } = await setup(t);
+  const post = (body, token) => fetch(`${base}/api/input`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await post({ action: 'text-edit', text: '未授权输入' })).status, 401);
+  assert.equal(calls.length, 0, 'unapproved text must never reach the Windows bridge');
+  const token = await pair(base, server, approvalInput);
+  const invalidEdits = [
+    { moveBefore: -1 }, { moveBefore: 2001 }, { moveBefore: 0.5 }, { moveBefore: '1' }, { moveBefore: null },
+    { deleteBefore: -1 }, { deleteBefore: 2001 }, { deleteBefore: false },
+    { moveAfter: -1 }, { moveAfter: 2001 }, { moveAfter: [] },
+    { moveBefore: 2000, deleteBefore: 2000, moveAfter: 1 },
+    { text: null }, { text: 12 }, { text: 'x'.repeat(2001) },
+    { text: '\u0000' }, { text: '\u0008' }, { text: '\u000B' }, { text: '\u001B' }, { text: '\u007F' },
+    { text: '\uD83D' }, { text: '\uDE42' }, { text: '\uD83D' + 'x' },
+  ];
+  for (const edit of invalidEdits) {
+    assert.equal((await post({ action: 'text-edit', text: '有效文字', ...edit }, token)).status, 400, JSON.stringify(edit));
+  }
+  assert.equal(calls.length, 0, 'invalid editing packets must not send partial keyboard input');
+  const valid = await post({ action: 'text-edit', text: '你好🙂\r\n新行\tTab', ignored: 'not forwarded' }, token);
+  assert.equal(valid.status, 200);
+  assert.deepEqual(calls.at(-1), { action: 'text-edit', data: {
+    action: 'text-edit', moveBefore: 0, deleteBefore: 0, text: '你好🙂\r\n新行\tTab', moveAfter: 0,
+  } });
+  assert.equal((await post({ action: 'text-edit', text: '汉'.repeat(2000) }, token)).status, 200, 'the existing JSON limit supports 2000 Chinese UTF-16 units');
+  assert.equal((await post({ action: 'text-edit', moveBefore: 2000, deleteBefore: 2000, moveAfter: 0, text: '' }, token)).status, 200);
+});
+
+test('live Unicode insertion, middle replacement and deletion arrive as complete ordered native edits', async (t) => {
+  const segmenter = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+  const split = (text) => Array.from(segmenter.segment(text), (item) => item.segment);
+  let document = [];
+  let caret = 0;
+  const nativeActions = [];
+  const { base, server, approvalInput } = await setup(t, {
+    bridge: { async send(action, data) {
+      nativeActions.push({ action, ...data });
+      if (action === 'text-edit') {
+        caret = Math.max(0, caret - data.moveBefore);
+        const removed = Math.min(caret, data.deleteBefore);
+        document.splice(caret - removed, removed);
+        caret -= removed;
+        const inserted = split(data.text.replace(/\r\n?/g, '\n'));
+        document.splice(caret, 0, ...inserted);
+        caret += inserted.length;
+        caret = Math.min(document.length, caret + data.moveAfter);
+      }
+      return { data: true };
+    }, close() {} },
+  });
+  const token = await pair(base, server, approvalInput);
+  const edit = async (value) => {
+    const response = await fetch(`${base}/api/input`, { method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'text-edit', ...value }),
+    });
+    assert.equal(response.status, 200);
+  };
+  await edit({ text: '甲🙂乙' });
+  assert.equal(document.join(''), '甲🙂乙');
+  await edit({ moveBefore: 1, deleteBefore: 1, text: '中文', moveAfter: 1 });
+  assert.equal(document.join(''), '甲中文乙');
+  assert.equal(caret, document.length, 'replacement must restore the remote caret past the preserved suffix');
+  await edit({ deleteBefore: 1, text: '' });
+  await edit({ text: '\r\n新行\t✅' });
+  assert.equal(document.join(''), '甲中文\n新行\t✅');
+  assert.deepEqual(nativeActions.map((packet) => packet.action), ['text-edit', 'text-edit', 'text-edit', 'text-edit'], 'each edit crosses the native boundary once instead of splitting into interleavable key requests');
+});
+
+test('a live text edit cannot be interleaved by another queued keyboard command', async (t) => {
+  let entered;
+  const firstEntered = new Promise((resolve) => { entered = resolve; });
+  let release;
+  const firstReleased = new Promise((resolve) => { release = resolve; });
+  const nativeActions = [];
+  const { base, server, approvalInput } = await setup(t, {
+    bridge: { async send(action, data) {
+      nativeActions.push({ action, ...data });
+      if (action === 'text-edit') { entered(); await firstReleased; }
+      return { data: true };
+    }, close() {} },
+  });
+  const token = await pair(base, server, approvalInput);
+  const post = (body) => fetch(`${base}/api/input`, { method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const editing = post({ action: 'text-edit', moveBefore: 2, deleteBefore: 1, text: '替换', moveAfter: 2 });
+  await firstEntered;
+  const key = post({ action: 'key', key: 'ENTER' });
+  await wait(30);
+  assert.deepEqual(nativeActions.map((packet) => packet.action), ['text-edit']);
+  release();
+  assert.equal((await editing).status, 200);
+  assert.equal((await key).status, 200);
+  assert.deepEqual(nativeActions.map((packet) => packet.action), ['text-edit', 'key']);
+});
+
 test('disconnect releases a held mouse button so a lost iPhone cannot leave a drag active', async (t) => {
   const { base, server, approvalInput, calls } = await setup(t);
   const token = await pair(base, server, approvalInput);
@@ -343,7 +779,8 @@ test('local host panel is protected and approval state never exposes controller 
 
 test('web resource allowlist serves controller files but hides host page from remote clients', async (t) => {
   const { base } = await setup(t);
-  for (const url of ['/', '/app.js', '/styles.css', '/favicon.svg', '/host', '/host.js', '/host.css']) {
+  const hostAssets = ['/host', '/host.js', '/host-qr.js', '/host.css'];
+  for (const url of ['/', '/app.js', '/styles.css', '/theme.css', '/theme.js', '/alpine-night.jpg', '/favicon.svg', ...hostAssets]) {
     const response = await fetch(`${base}${url}`);
     assert.equal(response.status, 200, url);
     assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
@@ -353,13 +790,14 @@ test('web resource allowlist serves controller files but hides host page from re
   for (const url of ['/server.js', '/windows-control.ps1', '/package.json', '/host.html', '/.env']) {
     assert.equal(await fetch(`${base}${url}`).then((response) => response.status), 404, url);
   }
-  const notLocal = await new Promise((resolve, reject) => {
-    const request = http.request(new URL('/host', base), { localAddress: '127.0.0.2' }, resolve);
-    request.once('error', reject);
-    request.end();
-  });
-  assert.equal(notLocal.statusCode, 403);
-  notLocal.resume();
+  for (const url of hostAssets) {
+    const notLocal = await new Promise((resolve, reject) => {
+      const request = http.get(new URL(url, base), { localAddress: '127.0.0.2' }, resolve);
+      request.once('error', reject);
+    });
+    assert.equal(notLocal.statusCode, 403, url);
+    notLocal.resume();
+  }
 });
 
 test('release clears held buttons and keeps the paired session valid', async (t) => {
@@ -631,10 +1069,17 @@ test('remembered device credentials survive a host restart while the trust file 
   assert.equal(listing.sessions.length, 1);
   assert.equal(listing.sessions[0].remembered, true);
   assert.equal(listing.sessions[0].connected, false);
+  assert.equal(listing.sessions[0].viewing, false);
   assert.ok(!JSON.stringify(listing).includes(stored.devices[0].tokenHash));
   assert.ok(!JSON.stringify(listing).includes('browser-device-id-0001'));
   const headers = { authorization: `Bearer ${authorization.token}`, 'content-type': 'application/json' };
+  assert.equal((await fetch(restarted.base + '/api/release', { method: 'POST', headers })).status, 200);
+  listing = await hostState(restarted.base);
+  assert.equal(listing.sessions[0].connected, true);
+  assert.equal(listing.sessions[0].viewing, false, 'restoring an authorization does not transmit a picture');
   assert.equal(await fetch(`${restarted.base}/api/screen.jpg`, { headers }).then((response) => response.status), 200);
+  assert.equal((await hostState(restarted.base)).sessions[0].viewing, true);
+  assert.equal(await fs.readFile(filename, 'utf8'), text, 'viewing activity stays in memory');
   assert.equal(await fetch(`${restarted.base}/api/input`, { method: 'POST', headers, body: JSON.stringify({ action: 'key', key: 'ENTER' }) }).then((response) => response.status), 200);
   assert.equal(await fetch(`${restarted.base}/api/release`, { method: 'POST', headers }).then((response) => response.status), 200);
   listing = await hostState(restarted.base);

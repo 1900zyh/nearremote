@@ -236,13 +236,15 @@ export function createFFmpegVideoFactory(options = {}) {
     factory.capabilities.codecsByFps = codecsByFps;
     factory.capabilities.codecs = codecsByFps['60'];
     factory.capabilities.codec = codecsByFps['60'].balanced;
-    if (initialization) return initialization;
+    // Display topology can change after the encoder has already been probed.
+    // Refresh capture inputs before returning the existing initialization task.
     if (nextDisplays) displays = nextDisplays;
     if (displays) {
       try { displays = normalizedDisplays(displays); capture = requestedCapture || 'ddagrab'; }
       catch { displays = undefined; capture = 'gdigrab'; }
     }
     factory.capabilities.capture = capture;
+    if (initialization) return initialization;
     if (!installed || explicitAvailability) {
       factory.capabilities.reason = installed ? undefined : '未找到视频组件，请准备 FFmpeg 后重启服务。';
       initialization = Promise.resolve(factory.capabilities);

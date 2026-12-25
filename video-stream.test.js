@@ -82,6 +82,44 @@ test('FFmpeg initialization reports its actual avcC codec and stop terminates it
   assert.equal(killed, 1);
 });
 
+test('an initialized encoder updates its capture topology after a second monitor is disabled', async () => {
+  const spawnedArguments = [];
+  const children = [];
+  const factory = createFFmpegVideoFactory({ available: true, executable: 'mock.exe', spawnProcess(_executable, args) {
+    spawnedArguments.push(args);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    children.push(child);
+    return child;
+  } });
+  const dual = { width: 3840, height: 1200, displays: [
+    { index: 0, x: 0, y: 0, width: 1920, height: 1200 },
+    { index: 1, x: 1920, y: 0, width: 1920, height: 1080 },
+  ] };
+  const single = { width: 1920, height: 1200, displays: [dual.displays[0]] };
+  await factory.initialize({ screen: dual, displays: dual.displays });
+  const first = factory({ profileId: 'native', fps: 90, screen: dual });
+  children[0].stdout.write(Buffer.from([0, 0, 0, 12, 97, 118, 99, 67, 1, 66, 192, 52]));
+  await first.ready;
+  first.stop();
+  await factory.initialize({ screen: single, displays: single.displays });
+  const second = factory({ profileId: 'native', fps: 90, screen: single });
+  const graph = spawnedArguments[1][spawnedArguments[1].indexOf('-filter_complex') + 1];
+  assert.equal((graph.match(/ddagrab=/g) || []).length, 1);
+  assert.ok(!graph.includes('output_idx=1'));
+  assert.ok(!graph.includes('xstack='));
+  assert.ok(graph.includes('scale=1920:1200'));
+  children[1].stdout.write(Buffer.from([0, 0, 0, 12, 97, 118, 99, 67, 1, 66, 192, 52]));
+  const metadata = await second.ready;
+  assert.equal(metadata.width, 1920);
+  assert.equal(metadata.height, 1200);
+  second.stop();
+  factory.close();
+  assert.equal(spawnedArguments.length, 2, 'topology refresh must not spawn another encoder probe');
+});
+
 test('DXGI capture preserves unequal monitor placement and downsizes before CPU composition', () => {
   const displays = [
     { index: 0, x: 0, y: 0, width: 1920, height: 1200 },

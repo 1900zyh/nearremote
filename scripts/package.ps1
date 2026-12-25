@@ -11,7 +11,10 @@ $requiredFiles = @(
   'package.json', 'README.md', 'server.js', 'video-stream.js', 'windows-control.ps1',
   'start.bat', 'stop.bat', 'scripts\launcher.vbs', 'scripts\launcher-common.ps1',
   'scripts\start-background.ps1', 'scripts\stop-background.ps1',
-  'public\index.html', 'public\app.js', 'tools\ffmpeg.exe',
+  'scripts\package-exe.ps1', 'scripts\windows-exe-launcher.cs', 'scripts\nearremote.ico', 'scripts\repair-network.ps1',
+  'public\index.html', 'public\app.js', 'public\styles.css',
+  'public\theme.css', 'public\theme.js', 'public\alpine-night.jpg', 'public\favicon.svg',
+  'public\host.html', 'public\host.js', 'public\host-qr.js', 'public\host.css', 'tools\ffmpeg.exe',
   'tools\FFmpeg-LICENSE.txt', 'tools\FFmpeg-SOURCE.txt'
 )
 foreach ($relative in $requiredFiles) {

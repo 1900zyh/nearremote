@@ -39,6 +39,34 @@ async function noOverflow(page, name) {
   assert.ok(size.content <= size.viewport, `${name} horizontally overflows: ${JSON.stringify(size)}`);
 }
 
+async function checkConnectionAddress(host, url) {
+  assert.equal(await host.locator('#network-select').inputValue(), url);
+  assert.equal((await host.locator('#connection-url').textContent()).trim(), url);
+  const qr = host.locator('#connection-qr');
+  assert.ok(await qr.isVisible(), 'the connection QR code must be visible');
+  assert.ok((await qr.getAttribute('aria-label'))?.includes(url), 'the QR label must identify the selected address');
+  return qr.evaluate((canvas) => canvas.toDataURL());
+}
+
+async function checkHostConfirmationCancellation(host) {
+  const submitted = [];
+  const recordAction = (request) => {
+    if (request.method() === 'POST') submitted.push(new URL(request.url()).pathname);
+  };
+  host.on('request', recordAction);
+  const dialog = host.locator('#confirm-dialog');
+  for (const selector of ['#revoke-all', '#stop-service']) {
+    await host.locator(selector).click();
+    await dialog.waitFor({ state: 'visible', timeout: 3000 });
+    await host.locator('#confirm-cancel').click();
+    await dialog.waitFor({ state: 'hidden', timeout: 3000 });
+    assert.deepEqual(submitted, [], `canceling ${selector} must not submit an action`);
+    assert.ok(server.listening, 'canceling must keep the service running');
+    assert.equal(server.remoteState.tokens.size, 1, 'canceling must keep the approved phone connected');
+  }
+  host.off('request', recordAction);
+}
+
 async function desktopPoint(page, x, y) {
   return page.locator('#screen-surface').evaluate((surface, target) => {
     const rect = surface.getBoundingClientRect();
@@ -66,6 +94,14 @@ async function assertFullscreenBounds(page, name) {
   });
   assert.ok(size.x >= -1 && size.y >= -1 && size.right <= size.width + 1 && size.bottom <= size.height + 1, `${name} panel is cropped: ${JSON.stringify(size)}`);
   assert.ok(size.exit.x >= 0 && size.exit.y >= 0 && size.exit.right <= size.width && size.exit.bottom <= size.height, `${name} exit button is cropped: ${JSON.stringify(size)}`);
+}
+
+async function openFullscreenMenu(page, name) {
+  await page.locator('#display-settings summary').tap();
+  const menu = await page.locator('.display-menu').boundingBox();
+  const viewport = page.viewportSize();
+  assert.ok(menu.x >= -1 && menu.y >= -1 && menu.x + menu.width <= viewport.width + 1 && menu.y + menu.height <= viewport.height + 1,
+    `${name} settings menu is cropped: ${JSON.stringify(menu)}`);
 }
 
 async function openPage(base, route, options) {
@@ -117,29 +153,65 @@ try {
       return { data: true };
     }, close() {},
   };
-  const serverOptions = { bridge, videoOptions: { available: false }, trustStorePath, screen: { width: 1600, height: 900 }, deviceName: '我的 Windows 电脑', addresses: new Set(['127.0.0.1']), pairCode: '654321', onPairRequest() {} };
+  const serverOptions = {
+    bridge, videoOptions: { available: false }, trustStorePath, screen: { width: 1600, height: 900 },
+    deviceName: '我的 Windows 电脑', addresses: new Set(['127.0.0.1']), pairCode: '654321', onPairRequest() {},
+    networkInterfaces: () => ({
+      WLAN: [{ family: 'IPv4', internal: false, address: '192.168.1.21' }],
+      'VMware Network Adapter VMnet8': [{ family: 'IPv4', internal: false, address: '192.168.88.1' }],
+    }),
+  };
   server = createRemoteServer(serverOptions);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const host = await openPage(base, '/host', { viewport: { width: 1440, height: 1000 } });
   await until(() => host.locator('#host-code').textContent().then((value) => value === '654321'), 'host code');
+  const wlanUrl = 'http://192.168.1.21:' + server.address().port;
+  const virtualUrl = 'http://192.168.88.1:' + server.address().port;
+  const wlanQr = await checkConnectionAddress(host, wlanUrl);
   await host.screenshot({ path: path.join(output, 'host-desktop.png'), fullPage: true });
   await noOverflow(host, 'host desktop');
+  assert.equal(await host.locator('html').getAttribute('data-theme'), 'dark');
+  await host.locator('#theme-toggle').click();
+  await host.reload();
+  await host.locator('#connection-qr').waitFor();
+  assert.equal(await host.locator('html').getAttribute('data-theme'), 'light', 'theme choice survives a reload');
+  assert.equal(await checkConnectionAddress(host, wlanUrl), wlanQr, 'the theme must not alter QR contrast');
+  await host.locator('#theme-toggle').click();
+  await host.locator('#network-select').selectOption(virtualUrl);
+  const virtualQr = await checkConnectionAddress(host, virtualUrl);
+  assert.ok(virtualQr !== wlanQr, 'changing networks must redraw the QR code');
+  // Keep the system clipboard untouched while verifying the exact address copied.
+  await host.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      async writeText(text) { window.copiedAddress = text; },
+    } });
+  });
+  await host.locator('#copy-address').click();
+  assert.equal(await host.evaluate(() => window.copiedAddress), virtualUrl);
+  await host.setViewportSize({ width: 320, height: 740 });
+  await noOverflow(host, 'narrow host with alternate network selected');
+  await host.setViewportSize({ width: 1440, height: 1000 });
+
   const phone = await openPage(base, '/', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1 });
   await until(() => phone.locator('#computer-name').textContent().then((value) => value === '我的 Windows 电脑'), 'phone status');
   await phone.screenshot({ path: path.join(output, 'phone-pairing.png'), fullPage: true });
   await noOverflow(phone, 'phone pairing');
+  assert.equal(await phone.locator('#touchpad').isVisible(), false, 'the pairing screen omits unavailable controls');
   await phone.locator('#pair-code').fill('654321');
   const deviceName = '我的 iPhone <script>window.injected=true</script>';
   await phone.locator('#device-name').fill(deviceName.slice(0, 32));
   await phone.locator('#pair-button').click();
   await until(() => host.locator('button[data-decision="approve"]').count().then(Boolean), 'pending approval');
+  // Rendering a new pairing request proves that a fresh host poll completed.
+  await checkConnectionAddress(host, virtualUrl);
   assert.equal(await phone.locator('#screen-image').isVisible(), false, 'no desktop before approval');
   assert.equal(await host.evaluate(() => window.injected), undefined, 'device name must not execute');
   await host.locator('button[data-decision="approve"]').click();
   await until(() => phone.locator('#screen-image').evaluate((image) => !image.hidden && image.naturalWidth > 0), 'authenticated desktop preview');
   await until(() => phone.locator('#left-button').isEnabled(), 'controller enabled');
   await phone.screenshot({ path: path.join(output, 'phone-connected.png'), fullPage: true });
+  await host.locator('.device-status.viewing').waitFor({ timeout: 5000 });
   await host.screenshot({ path: path.join(output, 'host-paired.png'), fullPage: true });
   await noOverflow(phone, 'connected phone');
   assert.equal(await phone.locator('#quality-select').inputValue(), 'balanced');
@@ -154,7 +226,21 @@ try {
   await until(() => captures.some((capture) => capture.maxWidth === 2560 && capture.quality === 92), 'super clear profile');
   await phone.locator('#quality-select').selectOption('balanced');
   await phone.locator('#fps-select').selectOption('20');
-  await phone.locator('#display-settings summary').click();
+  const beforeDismissal = inputs.length;
+  await phone.locator('#screen-surface').tap({ position: { x: 22, y: 45 } });
+  await until(() => phone.locator('.display-menu').isHidden(), 'tap outside closes the settings menu');
+  // The second finger lands after the first has already closed the menu.
+  const dismissal = await phone.context().newCDPSession(phone);
+  for (const target of ['#screen-surface', '#touchpad']) {
+    await phone.locator('#display-settings summary').tap();
+    const area = await phone.locator(target).boundingBox();
+    const touchPoints = [{ id: 1, x: area.x + 12, y: area.y + 48 }, { id: 2, x: area.x + 32, y: area.y + 48 }];
+    await dismissal.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints });
+    await dismissal.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await phone.locator('.display-menu').waitFor({ state: 'hidden' });
+  }
+  await dismissal.detach();
+  assert.ok(!inputs.slice(beforeDismissal).some((event) => ['pointer', 'click', 'button', 'scroll'].includes(event.action)), 'dismissing settings must not send remote input');
   assert.equal(maxCaptureInFlight, 1, 'rapid quality changes must not accumulate concurrent captures');
   assert.ok(await phone.evaluate(() => localStorage.getItem('nearremote.session')), 'approved authorization must survive closing the tab');
   const samePhone = await phone.context().newPage();
@@ -185,10 +271,7 @@ try {
   await phone.locator('#expand-button').click();
   await until(() => phone.locator('#screen-panel').evaluate((panel) => panel.classList.contains('landscape-rotated')), 'portrait fullscreen landscape fallback');
   await assertFullscreenBounds(phone, 'portrait fullscreen');
-  await phone.locator('#display-settings summary').click();
-  const rotatedMenu = await phone.locator('.display-menu').boundingBox();
-  const rotatedViewport = phone.viewportSize();
-  assert.ok(rotatedMenu.x >= -1 && rotatedMenu.y >= -1 && rotatedMenu.x + rotatedMenu.width <= rotatedViewport.width + 1 && rotatedMenu.y + rotatedMenu.height <= rotatedViewport.height + 1, 'quality menu must fit in rotated fullscreen');
+  await openFullscreenMenu(phone, 'rotated fullscreen');
   await phone.locator('#quality-select').selectOption('native');
   await phone.locator('#display-settings summary').click();
   for (const target of [{ x: 0.2, y: 0.3 }, { x: 0.8, y: 0.7 }]) {
@@ -233,6 +316,13 @@ try {
   await phone.screenshot({ path: path.join(output, 'phone-fullscreen-rotated.png') });
   await phone.locator('#rotate-button').click();
   await until(() => phone.locator('#screen-panel').evaluate((panel) => !panel.classList.contains('landscape-rotated')), 'automatic portrait mode');
+  await phone.setViewportSize({ width: 320, height: 568 });
+  await openFullscreenMenu(phone, 'compact portrait fullscreen');
+  await phone.locator('#fps-select').press('Escape');
+  assert.ok(await phone.locator('.display-menu').isHidden());
+  assert.ok(await phone.locator('#display-settings summary').evaluate((summary) => summary === document.activeElement));
+  assert.equal(await phone.locator('#expand-button').getAttribute('aria-pressed'), 'true', 'Escape closes settings before leaving fullscreen');
+  await phone.setViewportSize({ width: 390, height: 844 });
   await phone.locator('#rotate-button').click();
   await until(() => phone.locator('#screen-panel').evaluate((panel) => panel.classList.contains('landscape-rotated')), 'restore forced landscape');
   await phone.setViewportSize({ width: 844, height: 390 });
@@ -268,12 +358,15 @@ try {
   assert.ok(inputs.slice(beforeScroll).find((event) => event.action === 'scroll').deltaY < 0, 'swiping up should scroll the Windows page down');
   await phone.locator('#right-button').click();
   await until(() => inputs.some((event) => event.action === 'click' && event.button === 'right'), 'right click');
+  await phone.locator('#keyboard-shortcut').tap();
+  assert.equal(await phone.evaluate(() => document.activeElement.id), 'text-input', 'keyboard shortcut focuses the live input');
   const text = '你好，电脑！\n手机浏览器输入测试';
   await phone.locator('#text-input').fill(text);
-  await phone.locator('#send-text').click();
-  await until(() => inputs.some((event) => event.action === 'text' && event.text === text), 'Unicode text');
+  await until(() => inputs.some((event) => event.action === 'text-edit' && event.text === text), 'Unicode text without a Send button');
   await phone.locator('[data-key="ENTER"]').click();
   await until(() => inputs.some((event) => event.action === 'key' && event.key === 'ENTER'), 'keyboard key');
+  await phone.locator('#back-to-screen').tap();
+  assert.equal(await phone.evaluate(() => document.activeElement.id), 'screen-surface', 'returning from the keyboard focuses the desktop');
 
   phone.on('request', (request) => { if (request.url().endsWith('/api/release')) releases++; });
   await phone.locator('#drag-button').click();
@@ -294,8 +387,13 @@ try {
   await until(() => phone.locator('#left-button').isEnabled(), 'automatic connection after host restart');
   assert.equal(server.remoteState.pairRequests.size, 0, 'a remembered phone should not send another pairing request');
   assert.equal(server.remoteState.tokens.size, 1);
-  await host.reload();
+  await until(() => host.locator('#host-status').textContent().then((value) => value === '控制台已失效'), 'expired host console after restart');
+  assert.ok(await host.locator('#host-code').isHidden(), 'a stale host page hides the old code');
+  assert.ok(await host.locator('#stop-service').isDisabled());
+  await host.locator('#retry-host').click();
   await until(() => host.locator('button[data-session-id]').count().then((count) => count === 1), 'one remembered device after restart');
+  await checkConnectionAddress(host, wlanUrl);
+  await checkHostConfirmationCancellation(host);
 
   const wide = await openPage(base, '/', { viewport: { width: 1440, height: 1000 } });
   await wide.screenshot({ path: path.join(output, 'controller-desktop.png'), fullPage: true });

@@ -1,6 +1,6 @@
 {
   "name": "nearremote-lan",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "iPhone and Windows LAN remote-control prototype",
@@ -9,17 +9,21 @@
     "start": "powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File scripts/start-background.ps1 -OpenBrowser",
     "stop": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/stop-background.ps1",
     "start:console": "node server.js --open",
-    "check": "node --check server.js && node --check video-stream.js && node --check public/app.js && node --check public/host.js",
+    "check": "node --check server.js && node --check video-stream.js && node --check public/app.js && node --check public/host.js && node --check public/host-qr.js && node --check public/theme.js",
     "test": "node --test server.test.js video-stream.test.js",
     "test:browser": "node scripts/browser-smoke.mjs",
     "test:reconnect": "node scripts/browser-reconnect-smoke.mjs",
     "test:cursor": "node scripts/browser-cursor-smoke.mjs",
     "test:launcher": "node scripts/launcher-smoke.mjs",
     "test:ipad": "node scripts/browser-ipad-smoke.mjs",
+    "test:layout": "node scripts/browser-layout-smoke.mjs",
+    "test:text": "node scripts/browser-text-smoke.mjs",
     "test:video": "node scripts/browser-video-smoke.mjs",
     "test:video:live": "node scripts/browser-live-benchmark.mjs",
     "setup:video": "node scripts/setup-video.mjs",
     "benchmark:video": "node scripts/benchmark-video.mjs",
-    "package": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package.ps1"
+    "package": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package.ps1",
+    "package:exe": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package-exe.ps1",
+    "test:exe": "node scripts/exe-smoke.mjs"
   }
 }

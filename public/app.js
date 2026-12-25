@@ -98,7 +98,93 @@ const state = {
   manualPaused: false, recovering: false, reconnectTimer: null, reconnectAttempt: 0, connectionTask: null,
   showCursor: readPersistent(CURSOR_VISIBLE_KEY) !== 'false', actualCursor: null,
   cursorTask: null, cursorController: null, cursorUnsupported: false, lastLocalCursorAt: -Infinity,
+  hostStatusTask: null, hostStatusController: null, hostCheckFailed: false, layoutPollTask: null, layoutPollTimer: null,
+  hostLayoutSignature: null, hostLayoutRevision: null, hostLayoutServerId: null,
+  layoutUpdating: false,
 };
+
+// The phone keeps an editing context for the text it has already relayed. It
+// is not a copy of the computer's whole document and is never persisted.
+const liveText = { value: '', generation: 0, pending: 0, composing: false, compositionGeneration: 0,
+  discardCompositionInput: false, message: '' };
+const textSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+function textUnits(value) {
+  return textSegmenter ? Array.from(textSegmenter.segment(value), (item) => item.segment) : Array.from(value);
+}
+
+function updateLiveTextStatus() {
+  const input = $('text-input');
+  if ($('text-count')) $('text-count').textContent = `${input?.value.length || 0} / 2000`;
+  if ($('clear-text-input')) $('clear-text-input').disabled = !input?.value.length && !liveText.composing;
+  const status = $('live-text-status');
+  if (!status) return;
+  const kind = !controlsEnabled() ? 'paused' : liveText.composing ? 'composing' : liveText.pending ? 'pending' : 'ready';
+  status.dataset.state = kind;
+  status.textContent = !controlsEnabled() ? '连接恢复后可继续实时输入'
+    : liveText.composing ? '正在选字，确认后自动输入电脑'
+      : liveText.pending ? '正在同步到电脑…'
+        : liveText.message || '实时输入 · 输入法确认后自动同步';
+}
+
+function resetLiveText(message = '') {
+  const input = $('text-input');
+  const hadContext = Boolean(liveText.value || input?.value || liveText.composing || liveText.pending);
+  if (!hadContext && !message) return;
+  liveText.generation++;
+  liveText.value = '';
+  liveText.pending = 0;
+  if (liveText.composing) liveText.discardCompositionInput = true;
+  // Disabling the field can cancel a mobile IME without compositionend.
+  // Keep its generation invalidated, but let the next genuine edit proceed.
+  liveText.composing = false;
+  liveText.message = message;
+  if (input) input.value = '';
+  updateLiveTextStatus();
+}
+
+function liveTextPatch(before, after) {
+  const oldUnits = textUnits(before);
+  const newUnits = textUnits(after);
+  let prefix = 0;
+  while (prefix < oldUnits.length && prefix < newUnits.length && oldUnits[prefix] === newUnits[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < oldUnits.length - prefix && suffix < newUnits.length - prefix
+    && oldUnits[oldUnits.length - 1 - suffix] === newUnits[newUnits.length - 1 - suffix]) suffix++;
+  return { action: 'text-edit', moveBefore: suffix, deleteBefore: oldUnits.length - prefix - suffix,
+    text: newUnits.slice(prefix, newUnits.length - suffix).join(''), moveAfter: suffix };
+}
+
+function syncLiveTextValue() {
+  const input = $('text-input');
+  if (!input || liveText.composing) return false;
+  if (!controlsEnabled()) {
+    resetLiveText('连接中断时的文字不会自动重发，请恢复后继续输入。');
+    return false;
+  }
+  if (input.value === liveText.value) { updateLiveTextStatus(); return true; }
+  if (input.value.length > 2000) {
+    input.value = liveText.value;
+    liveText.message = '手机输入框最多保留 2000 个字符，可清空手机框后继续输入。';
+    updateLiveTextStatus();
+    return false;
+  }
+  const before = liveText.value;
+  const after = input.value;
+  const selectionStart = input.selectionStart;
+  const selectionEnd = input.selectionEnd;
+  if (!enqueue(liveTextPatch(before, after))) {
+    input.value = before;
+    input.setSelectionRange(Math.min(selectionStart, before.length), Math.min(selectionEnd, before.length));
+    liveText.message = '当前操作队列已满，此次文字未发送，请稍后重新输入。';
+    updateLiveTextStatus();
+    return false;
+  }
+  liveText.value = after;
+  liveText.pending++;
+  liveText.message = '';
+  updateLiveTextStatus();
+  return true;
+}
 
 const expandedView = {
   active: false, preferLandscape: !isTabletDevice(), nativeEntered: false, ownsOrientationLock: false,
@@ -127,7 +213,12 @@ async function api(path, { method = 'GET', data, token, signal, raw = false, kee
       const result = await response.json().catch(() => ({}));
       throw new APIError(result.error || `请求未成功（${response.status}）`, response.status, response.status >= 500 || response.status === 408);
     }
-    return raw ? await response.blob() : await response.json();
+    if (raw) {
+      const blob = await response.blob();
+      blob.desktopLayout = readResponseLayout(response.headers);
+      return blob;
+    }
+    return await response.json();
   } catch (error) {
     if (error.name === 'AbortError') throw new APIError('电脑响应超时，请检查网络连接。', 0, true);
     if (error instanceof APIError) throw error;
@@ -149,7 +240,8 @@ function setStatus(message, kind = 'idle') {
   $('connection-status').dataset.state = kind;
 }
 
-function controlsEnabled() { return state.active && !state.paused && !state.revoking; }
+function pictureEnabled() { return state.active && !state.paused && !state.revoking; }
+function controlsEnabled() { return pictureEnabled() && !state.layoutUpdating; }
 function hasVisualFrame() { return state.videoReady || Boolean(state.imageURL); }
 
 function cursorTrackingEnabled() {
@@ -196,8 +288,8 @@ function syncCursorTracking() {
           state.actualCursor = { ...sample };
           if (!hasLocalCursorPrediction()) {
             state.pointer = { x: sample.x, y: sample.y };
-            if (previous && !previous.leftDown && sample.leftDown) pulseCursor('left');
-            if (previous && !previous.rightDown && sample.rightDown) pulseCursor('right');
+            if (previous && !previous.leftDown && sample.leftDown) { resetLiveText(); pulseCursor('left'); }
+            if (previous && !previous.rightDown && sample.rightDown) { resetLiveText(); pulseCursor('right'); }
           }
           if (changed || cursor.dataset.source !== 'computer') updateCursor();
         }
@@ -240,7 +332,7 @@ function shouldReconnect() {
 }
 
 function scheduleReconnect(immediate = false) {
-  if (!shouldReconnect() || controlsEnabled() || state.reconnectTimer || state.connectionTask || state.restoring) return;
+  if (!shouldReconnect() || pictureEnabled() || state.reconnectTimer || state.connectionTask || state.restoring) return;
   const delay = immediate ? 0 : Math.min(15_000, 2000 * 2 ** Math.min(3, state.reconnectAttempt++));
   if (delay) {
     setStatus(`等待电脑恢复 · ${delay / 1000} 秒后重试`, 'pending');
@@ -258,7 +350,8 @@ function recoverConnection(message = '连接暂时中断，配对信息已保留
   state.active = false;
   state.recovering = true;
   state.host = null;
-  setStatus('等待电脑重新连接', 'pending');
+  if (!state.autoReconnect) $('connection-panel').open = true;
+  setStatus(state.autoReconnect ? '等待电脑重新连接' : '等待手动连接', 'pending');
   render();
   notice(state.autoReconnect ? `${message} 正在等待自动恢复。` : `${message} 请点击「恢复连接」重试。`, 'warning');
   scheduleReconnect();
@@ -267,8 +360,13 @@ function recoverConnection(message = '连接暂时中断，配对信息已保留
 $('auto-reconnect')?.addEventListener('change', () => {
   state.autoReconnect = $('auto-reconnect').checked;
   try { localStorage.setItem(AUTO_RECONNECT_KEY, String(state.autoReconnect)); } catch { /* Keep the preference for this open page. */ }
-  if (!state.autoReconnect) cancelReconnect();
-  else if (state.token && !state.manualPaused) {
+  if (!state.autoReconnect) {
+    cancelReconnect();
+    if (state.token && !state.active && !state.manualPaused) {
+      setStatus('等待手动连接');
+      notice('自动连接已关闭。点击「恢复连接」即可继续。');
+    }
+  } else if (state.token && !state.manualPaused) {
     state.connectionWanted = true;
     scheduleReconnect(true);
   }
@@ -304,6 +402,11 @@ function viewedRegion() {
 function updateDisplayOptions() {
   const select = $('display-select');
   const desktop = desktopLayout();
+  if (state.display.screen?.startsWith('display:')
+    && !desktop.displays.some((display) => display.index === Number(state.display.screen.slice(8)))) {
+    state.display.screen = 'auto';
+    saveDisplayPreferences();
+  }
   const signature = JSON.stringify(desktop);
   if (select && select.dataset.layout !== signature) {
     const entries = [['auto', isTabletDevice() ? '自动 · 主屏' : '自动'], ['all', desktop.displays.length > 1 ? '双屏总览' : '整个桌面'],
@@ -350,12 +453,13 @@ function render() {
   document.body.classList.toggle('session-active', state.active);
   $('pair-form').hidden = Boolean(state.token) || state.pairing;
   $('pair-waiting').hidden = !state.pairing;
+  $('retry-host-button').hidden = !state.hostCheckFailed || Boolean(state.token) || state.pairing;
   $('saved-session').hidden = !state.token || state.active;
-  $('connected-info').hidden = !state.token;
+  $('connected-info').hidden = !state.active;
   $('pair-button').disabled = state.pairing || !state.host;
-  $('disconnect-button').disabled = state.revoking || state.restoring;
-  $('disconnect-button').textContent = '断开连接';
+  $('disconnect-button').disabled = !state.active || state.revoking || state.restoring;
   if ($('forget-device-button')) {
+    $('forget-device-button').hidden = !state.token;
     $('forget-device-button').disabled = state.revoking || state.restoring;
     $('forget-device-button').textContent = state.revoking ? '正在撤销授权…' : '忘记此电脑并撤销授权';
   }
@@ -370,16 +474,18 @@ function render() {
   $('screen-surface').classList.toggle('has-image', hasVisualFrame());
   $('live-dot').classList.toggle('active', enabled && hasVisualFrame());
   $('preview-state').textContent = state.paused ? '已暂停' : enabled ? '实时预览' : '桌面预览';
-  $('pointer-help').textContent = state.drag ? '拖动已开启，移动后再点「拖动」松开' : enabled ? '轻点即单击，双指上下滑动滚动' : state.token ? '点击继续控制，恢复触控与键盘' : '先连接电脑，再开始操作';
+  const inactiveHint = state.active ? '点击继续控制，恢复触控与键盘' : state.token ? '请先恢复连接，再开始操作' : '先连接电脑，再开始操作';
+  $('pointer-help').textContent = state.drag ? '拖动已开启，移动后再点「拖动」松开' : enabled ? '轻点即单击，双指上下滑动滚动' : inactiveHint;
   $('drag-button').setAttribute('aria-pressed', String(state.drag));
-  for (const id of ['left-button', 'right-button', 'drag-button', 'text-input']) $(id).disabled = !enabled;
+  for (const id of ['left-button', 'right-button', 'drag-button', 'text-input', 'keyboard-shortcut']) $(id).disabled = !enabled;
   for (const button of document.querySelectorAll('[data-key]')) button.disabled = !enabled;
-  $('send-text').disabled = !enabled || !$('text-input').value.length;
+  updateLiveTextStatus();
   $('pair-code').disabled = state.pairing;
   $('device-name').disabled = state.pairing;
   if ($('show-cursor')) $('show-cursor').checked = state.showCursor;
   updateCursor();
   syncCursorTracking();
+  syncLayoutPolling();
   updateZoomControls();
 }
 
@@ -448,8 +554,15 @@ $('display-settings').addEventListener('toggle', () => {
   $('screen-panel').classList.toggle('settings-open', $('display-settings').open);
 });
 document.addEventListener('pointerdown', (event) => {
-  if (!$('display-settings').contains(event.target)) $('display-settings').open = false;
-});
+  const settings = $('display-settings');
+  if (!settings.open || settings.contains(event.target)) return;
+  settings.open = false;
+  // Dismissing the menu over the preview or pad is a local gesture.
+  if (event.target.closest('#screen-surface, #touchpad') && !event.target.closest('button')) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, { capture: true });
 
 function waitForFrame(ms, signal) {
   if (signal.aborted || ms <= 0) return Promise.resolve();
@@ -567,7 +680,7 @@ async function runVideoStream({ controller: parentController, token, profile, ge
       if (state.videoResource === resource && !signal.aborted) $('video-play-button').hidden = false;
     });
   };
-  const isCurrent = () => state.videoResource === resource && generation === state.frameGeneration && controlsEnabled() && token === state.token && !signal.aborted;
+  const isCurrent = () => state.videoResource === resource && generation === state.frameGeneration && pictureEnabled() && token === state.token && !signal.aborted;
   const markFrame = (presentedFrames, presented = true) => {
     if (!isCurrent()) return;
     resource.lastFrameAt = performance.now();
@@ -578,6 +691,7 @@ async function runVideoStream({ controller: parentController, token, profile, ge
     const width = video.videoWidth;
     const height = video.videoHeight;
     if (width && height && (!state.videoReady || width !== state.frameWidth || height !== state.frameHeight)) {
+      state.layoutUpdating = false;
       state.videoReady = true;
       state.frameWidth = width;
       state.frameHeight = height;
@@ -662,6 +776,8 @@ async function runVideoStream({ controller: parentController, token, profile, ge
       const result = await response.json().catch(() => ({}));
       throw new APIError(result.error || '视频通道暂不可用。', response.status);
     }
+    if (!await validatePictureLayout(readResponseLayout(response.headers))) return;
+    if (!isCurrent()) return;
     if (!response.body || !(response.headers.get('content-type') || '').includes('video/mp4')) throw new APIError('电脑返回的视频格式无法识别。');
     const actualCodec = response.headers.get('x-video-codec');
     const actualMime = actualCodec && /^avc1\.[0-9a-f]{6}$/i.test(actualCodec) ? `video/mp4; codecs="${actualCodec}"` : mime;
@@ -720,7 +836,7 @@ function startFrames() {
     // Profile changes cancel and drain the previous fetch/decode before a new
     // one starts, so a slow phone never accumulates stale frames.
     if (previousTask) await previousTask.catch(() => {});
-    if (generation !== state.frameGeneration || !controlsEnabled() || token !== state.token) return;
+    if (generation !== state.frameGeneration || !pictureEnabled() || token !== state.token) return;
     const controller = new AbortController();
     state.frameController = controller;
     state.frameSamples = [];
@@ -731,7 +847,7 @@ function startFrames() {
         await runVideoStream({ controller, token, profile, generation, ...choice });
         return;
       } catch (error) {
-        if (generation !== state.frameGeneration || !controlsEnabled() || controller.signal.aborted) return;
+        if (generation !== state.frameGeneration || !pictureEnabled() || controller.signal.aborted) return;
         if (error.status === 401) {
           forgetSession('电脑已撤销这台手机的授权，请重新配对。');
           return;
@@ -747,22 +863,25 @@ function startFrames() {
     state.transport = 'jpeg';
     $('stream-mode').textContent = state.display.fps > 30 ? '兼容画面 · 最高目标 30 帧' : '兼容画面';
     render();
-    while (generation === state.frameGeneration && controlsEnabled() && token === state.token && !controller.signal.aborted) {
+    while (generation === state.frameGeneration && pictureEnabled() && token === state.token && !controller.signal.aborted) {
       const started = performance.now();
       let retryDelay = 0;
       try {
         const blob = await api(screenPath(profile), { token, raw: true, signal: controller.signal });
-        if (generation !== state.frameGeneration || !controlsEnabled()) break;
+        if (generation !== state.frameGeneration || !pictureEnabled()) break;
+        if (!await validatePictureLayout(blob.desktopLayout)) continue;
+        if (generation !== state.frameGeneration || !pictureEnabled()) break;
         if (!blob.type.startsWith('image/') || blob.size > MAX_SCREEN_BYTES) throw new APIError('电脑返回的屏幕画面无法显示。');
         const nextURL = URL.createObjectURL(blob);
         const image = new Image();
         image.src = nextURL;
         try { await image.decode(); } catch { URL.revokeObjectURL(nextURL); throw new APIError('桌面画面加载失败，正在重试。'); }
-        if (generation !== state.frameGeneration || !controlsEnabled()) { URL.revokeObjectURL(nextURL); break; }
+        if (generation !== state.frameGeneration || !pictureEnabled()) { URL.revokeObjectURL(nextURL); break; }
         const previous = state.imageURL;
         const firstFrame = !previous;
         const dimensionsChanged = state.frameWidth !== image.naturalWidth || state.frameHeight !== image.naturalHeight;
         state.imageURL = nextURL;
+        state.layoutUpdating = false;
         $('screen-image').src = nextURL;
         $('screen-image').hidden = false;
         if (previous) requestAnimationFrame(() => URL.revokeObjectURL(previous));
@@ -779,7 +898,7 @@ function startFrames() {
         // The remainder of the controls only changes with connection state.
         if (firstFrame) render();
       } catch (error) {
-        if (generation !== state.frameGeneration || !controlsEnabled()) break;
+        if (generation !== state.frameGeneration || !pictureEnabled()) break;
         if (error.status === 401) { forgetSession('电脑已撤销这台手机的授权，请重新配对。'); break; }
         if (error.network || error.status === 403) {
           recoverConnection('电脑服务或网络暂时不可用，配对信息已保留。');
@@ -798,6 +917,7 @@ function startFrames() {
 }
 
 function beginSession(token, initialImageURL = null) {
+  resetLiveText();
   cancelReconnect(true);
   state.token = token;
   const persistent = rememberToken(token);
@@ -809,6 +929,7 @@ function beginSession(token, initialImageURL = null) {
   state.manualPaused = false;
   state.connectionWanted = true;
   state.recovering = false;
+  state.layoutUpdating = false;
   state.actualCursor = null;
   state.cursorUnsupported = false;
   state.lastLocalCursorAt = -Infinity;
@@ -822,7 +943,7 @@ function beginSession(token, initialImageURL = null) {
     if (previous) URL.revokeObjectURL(previous);
   }
   setStatus('连接正常', 'connected');
-  if (persistent) notice('已连接并记住这台电脑，下次打开网页会自动连接。');
+  if (persistent) notice('已连接并记住这台电脑。');
   else notice('已连接。浏览器暂时无法保存长期配对，关闭页面后可能需要重新配对。', 'warning');
   if (isTabletDevice() || matchMedia('(max-width: 640px)').matches) $('connection-panel').open = false;
   render();
@@ -830,10 +951,12 @@ function beginSession(token, initialImageURL = null) {
 }
 
 function forgetSession(message) {
+  resetLiveText();
   cancelReconnect(true);
   state.connectionWanted = false;
   state.manualPaused = true;
   state.recovering = false;
+  state.layoutUpdating = false;
   if (expandedView.active) exitExpanded();
   stopFrames();
   const forgottenToken = state.token;
@@ -857,31 +980,195 @@ function forgetSession(message) {
   resetGestures();
   render();
   const newerToken = savedToken();
-  notice(newerToken && newerToken !== forgottenToken ? '授权已在另一页面更新，刷新此页即可自动连接。' : message);
+  notice(newerToken && newerToken !== forgottenToken ? '授权已在另一页面更新，请刷新此页。' : message);
+}
+
+function layoutSignature(screen) {
+  if (!screen || !Number.isFinite(screen.width) || !Number.isFinite(screen.height)
+    || screen.width <= 0 || screen.height <= 0) throw new APIError('电脑返回的屏幕尺寸无效。');
+  const displays = Array.isArray(screen.displays) ? screen.displays.map(({ index, x, y, width, height, primary }) => ({
+    index, x, y, width, height, primary: Boolean(primary),
+  })).sort((left, right) => left.index - right.index) : [];
+  return JSON.stringify({ width: screen.width, height: screen.height, displays });
+}
+
+function readResponseLayout(headers) {
+  const number = (name) => {
+    const value = headers.get(name);
+    const parsed = value === null ? null : Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  };
+  return { revision: number('x-layout-revision'), width: number('x-desktop-width'), height: number('x-desktop-height') };
+}
+
+function pictureLayoutMatches(layout) {
+  if (!layout) return true;
+  return (layout.revision === null || state.hostLayoutRevision === null || layout.revision === state.hostLayoutRevision)
+    && (layout.width === null || layout.width === state.host?.screen.width)
+    && (layout.height === null || layout.height === state.host?.screen.height);
+}
+
+async function validatePictureLayout(layout) {
+  if (pictureLayoutMatches(layout)) return true;
+  if (layout.revision !== null && state.hostLayoutRevision !== null && layout.revision < state.hostLayoutRevision) return false;
+  const token = state.token;
+  const wantedPicture = pictureEnabled();
+  state.layoutUpdating = true;
+  stopFrames();
+  clearImage();
+  releaseLayoutGesture();
+  $('preview-state').textContent = '显示器已更新，正在调整画面';
+  try {
+    const host = await requestHostStatus();
+    if (token !== state.token || !state.token) return false;
+    const changed = applyHostStatus(host);
+    if (!pictureLayoutMatches(layout)) throw new APIError('电脑正在更新显示器配置。', 0, true);
+    if (!changed && wantedPicture && pictureEnabled() && !state.restoring) void startFrames();
+  } catch (error) {
+    if (token === state.token && wantedPicture) recoverConnection('正在等待电脑显示器配置更新，配对信息已保留。');
+  }
+  return false;
+}
+
+function requestHostStatus() {
+  if (state.hostStatusTask) return state.hostStatusTask;
+  const controller = new AbortController();
+  state.hostStatusController = controller;
+  const task = api('/api/status', { signal: controller.signal });
+  state.hostStatusTask = task;
+  void task.finally(() => {
+    if (state.hostStatusTask === task) state.hostStatusTask = null;
+    if (state.hostStatusController === controller) state.hostStatusController = null;
+  }).catch(() => {});
+  return task;
+}
+
+function applyHostStatus(host) {
+  const signature = layoutSignature(host.screen);
+  const revision = Number.isSafeInteger(host.layoutRevision) ? host.layoutRevision : null;
+  const sameServer = !state.hostLayoutServerId || !host.serverId || state.hostLayoutServerId === host.serverId;
+  const changed = state.hostLayoutSignature !== null && (state.hostLayoutSignature !== signature
+    || (sameServer && revision !== null && state.hostLayoutRevision !== null && revision !== state.hostLayoutRevision));
+  const restartPicture = changed && pictureEnabled() && !state.restoring;
+  if (changed) {
+    // An image captured for the previous virtual desktop must not be cropped
+    // with the new coordinates, nor can an old drag continue across layouts.
+    stopFrames();
+    clearImage();
+    state.layoutUpdating = true;
+    state.actualCursor = null;
+    state.viewportZoom = 1;
+    state.viewportPan = { x: 0, y: 0 };
+    state.panMode = false;
+    state.viewSignature = null;
+  }
+  state.host = host;
+  state.hostLayoutSignature = signature;
+  state.hostLayoutRevision = revision;
+  state.hostLayoutServerId = host.serverId || null;
+  updateDisplayOptions();
+  $('computer-name').textContent = host.deviceName || '我的电脑';
+  if (changed || !hasVisualFrame()) $('screen-meta').textContent = `${host.screen.width} × ${host.screen.height}`;
+  if (changed) {
+    releaseLayoutGesture();
+    if (restartPicture) {
+      $('preview-state').textContent = '显示器已更新，正在调整画面';
+      notice('电脑显示器已更新，正在自动调整画面和操作位置。');
+      void startFrames();
+    }
+    else if (!state.active || state.paused) state.layoutUpdating = false;
+  }
+  return changed;
+}
+
+function layoutPollingEnabled() {
+  return Boolean(state.token) && !state.destroying && !state.revoking && !document.hidden;
+}
+
+function stopLayoutPolling() {
+  clearTimeout(state.layoutPollTimer);
+  state.layoutPollTimer = null;
+  if (state.layoutPollTask) state.hostStatusController?.abort();
+}
+
+function syncLayoutPolling(immediate = false) {
+  if (!layoutPollingEnabled()) { stopLayoutPolling(); return; }
+  if (state.layoutPollTask || state.layoutPollTimer) return;
+  state.layoutPollTimer = setTimeout(() => {
+    state.layoutPollTimer = null;
+    if (!layoutPollingEnabled()) return;
+    if (state.connectionTask || state.restoring) { syncLayoutPolling(); return; }
+    const token = state.token;
+    const task = (async () => {
+      try {
+        const host = await requestHostStatus();
+        if (token !== state.token || !layoutPollingEnabled()) return;
+        applyHostStatus(host);
+      } catch { /* Picture/reconnection paths handle network errors separately. */ }
+    })();
+    state.layoutPollTask = task;
+    void task.finally(() => {
+      if (state.layoutPollTask === task) state.layoutPollTask = null;
+      syncLayoutPolling();
+    });
+  }, immediate ? 0 : 2000);
 }
 
 async function checkHost() {
+  if (!state.token && state.hostCheckFailed) {
+    $('retry-host-button').disabled = true;
+    $('computer-name').textContent = '正在重新检测电脑…';
+    setStatus('正在检测', 'pending');
+    notice();
+  }
   try {
-    const host = await api('/api/status');
-    if (!host.screen || !Number.isFinite(host.screen.width) || !Number.isFinite(host.screen.height)) throw new APIError('电脑返回的屏幕尺寸无效。');
-    state.host = host;
-    updateDisplayOptions();
-    $('computer-name').textContent = host.deviceName || '我的电脑';
-    $('screen-meta').textContent = `${host.screen.width} × ${host.screen.height}`;
+    const host = await requestHostStatus();
+    applyHostStatus(host);
+    state.hostCheckFailed = false;
     if (!state.active && !state.pairing) setStatus(state.token ? '已记住这台电脑' : '等待配对');
-    render();
-    updateCursor();
   } catch (error) {
     state.host = null;
+    state.hostCheckFailed = true;
     $('computer-name').textContent = '暂时无法连接电脑';
     setStatus('连接不可用', 'error');
     notice(error.message, 'error');
+  } finally {
+    $('retry-host-button').disabled = false;
     render();
   }
 }
 
+$('retry-host-button').addEventListener('click', () => void initializeConnection());
+
+function normalizePairDigits(text) {
+  return text.replace(/[０-９]/g, (digit) => digit.normalize('NFKC'));
+}
+
+$('pair-code').addEventListener('paste', (event) => {
+  // Validate the entire clipboard before maxlength can truncate a longer number.
+  event.preventDefault();
+  const text = event.clipboardData?.getData('text/plain') || '';
+  const code = normalizePairDigits(text).replace(/[\s‐‑－-]/g, '');
+  const valid = /^\d{6}$/.test(code);
+  $('pair-code-error').hidden = valid;
+  if (valid) $('pair-code').value = code;
+});
+
+$('pair-code').addEventListener('input', (event) => {
+  $('pair-code-error').hidden = true;
+  if (event.isComposing) return;
+  const field = event.target;
+  const normalized = normalizePairDigits(field.value);
+  if (normalized !== field.value) {
+    const caret = field.selectionStart;
+    field.value = normalized;
+    field.setSelectionRange(caret, caret);
+  }
+});
+
 $('pair-form').addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (!state.host || state.pairing || state.token) return;
   const code = $('pair-code').value.trim();
   const name = $('device-name').value.trim();
   if (!/^\d{6}$/.test(code)) { notice('请输入电脑上显示的六位数字配对码。', 'warning'); return; }
@@ -971,6 +1258,13 @@ async function resume(automatic = false, hostAlreadyChecked = false) {
   try {
     const profile = state.display.profile;
     const blob = await api(screenPath(profile), { token, raw: true });
+    if (!await validatePictureLayout(blob.desktopLayout)) {
+      if (generation === state.resumeGeneration && token === state.token && state.host && !document.hidden) {
+        state.restoring = false;
+        void resume(automatic, true);
+      }
+      return;
+    }
     if (!blob.type.startsWith('image/') || blob.size > MAX_SCREEN_BYTES) throw new APIError('电脑返回的屏幕画面无法显示。');
     imageURL = URL.createObjectURL(blob);
     const image = new Image();
@@ -1057,7 +1351,8 @@ function queueRelease({ immediate = false } = {}) {
 }
 
 function pause(background = false, recovering = false) {
-  if (!state.token) return;
+  if (!state.token || (background && !state.active && !state.restoring)) return;
+  resetLiveText(recovering ? '连接中断，未确认的文字不会自动重发。恢复后请继续输入。' : '');
   cancelReconnect();
   if (!background && !recovering) {
     state.connectionWanted = false;
@@ -1084,6 +1379,7 @@ $('pause-button').addEventListener('click', () => pause());
 
 function enqueue(command) {
   if (!controlsEnabled()) return false;
+  if (['pointer', 'click', 'button', 'key'].includes(command.action)) resetLiveText();
   const previous = state.queue.at(-1);
   if (command.action === 'pointer' && previous?.command?.action === 'pointer') {
     previous.command = command;
@@ -1103,7 +1399,8 @@ function enqueue(command) {
       return false;
     }
   }
-  state.queue.push({ action: 'input', command, token: state.token, epoch: state.epoch });
+  state.queue.push({ action: 'input', command, token: state.token, epoch: state.epoch,
+    ...(command.action === 'text-edit' ? { textGeneration: liveText.generation } : {}) });
   void pump();
   return true;
 }
@@ -1120,11 +1417,19 @@ async function pump() {
         ...(job.command ? { data: job.command } : {}),
         keepalive: job.action === 'release',
       });
+      if (job.command?.action === 'text-edit' && job.textGeneration === liveText.generation) {
+        liveText.pending = Math.max(0, liveText.pending - 1);
+        if (!liveText.pending) liveText.message = '已同步到电脑 · 可继续输入';
+        updateLiveTextStatus();
+      }
     } catch (error) {
       if (job.token !== state.token || job.epoch !== state.epoch) continue;
       if (error.status === 401) { forgetSession('控制授权已失效，请重新配对。'); break; }
       if (job.action !== 'release') {
-        recoverConnection('控制指令未能送达，已丢弃待发送操作，配对信息保留。');
+        if (job.command?.action === 'text-edit') resetLiveText('此次输入未确认，未完成的文字不会自动重发。');
+        recoverConnection(error.status === 409
+          ? '电脑显示器已更新，旧操作已取消，正在重新调整画面。'
+          : '控制指令未能送达，已丢弃待发送操作，配对信息保留。');
       }
     }
   }
@@ -1379,7 +1684,10 @@ $('pan-toggle')?.addEventListener('click', () => {
 const screenPointers = new Map();
 let screenGesture = null;
 $('screen-surface').addEventListener('pointerdown', (event) => {
+  if (event.target.closest('button')) return;
   if (!controlsEnabled() || !hasVisualFrame() || screenPointers.size >= 2 || event.button !== 0) return;
+  // A second finger must not start a remote gesture when the first dismissed settings.
+  if (event.pointerType === 'touch' && !event.isPrimary && !screenPointers.size) return;
   const point = pointOnImage(event, screenPointers.size === 0);
   if (!point) return;
   event.preventDefault();
@@ -1506,6 +1814,7 @@ function scrollBy(x, y) {
 }
 $('touchpad').addEventListener('pointerdown', (event) => {
   if (!controlsEnabled() || event.button !== 0) return;
+  if (event.pointerType === 'touch' && !event.isPrimary && !padPointers.size) return;
   event.preventDefault();
   $('touchpad').setPointerCapture(event.pointerId);
   padPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -1557,23 +1866,76 @@ function resetGestures() {
   scrollTimer = null;
 }
 
-$('text-input').addEventListener('input', () => {
-  $('text-count').textContent = `${$('text-input').value.length} / 2000`;
-  $('send-text').disabled = !controlsEnabled() || !$('text-input').value.length;
+$('keyboard-shortcut').addEventListener('click', () => {
+  if (!controlsEnabled()) return;
+  // iOS requires focus in the tap handler to open the software keyboard.
+  $('text-input').focus({ preventScroll: true });
+  $('text-form').scrollIntoView({ block: 'start' });
+});
+$('back-to-screen').addEventListener('click', () => {
+  $('text-input').blur();
+  $('screen-surface').focus({ preventScroll: true });
+  $('screen-panel').scrollIntoView({ block: 'start' });
+});
+
+$('text-input').addEventListener('compositionstart', () => {
+  liveText.composing = true;
+  liveText.compositionGeneration = liveText.generation;
+  liveText.discardCompositionInput = false;
+  liveText.message = '';
+  updateLiveTextStatus();
+});
+$('text-input').addEventListener('compositionend', () => {
+  const cancelled = liveText.compositionGeneration !== liveText.generation || liveText.discardCompositionInput;
+  liveText.composing = false;
+  if (cancelled) {
+    $('text-input').value = liveText.value;
+    liveText.discardCompositionInput = true;
+    updateLiveTextStatus();
+    return;
+  }
+  syncLiveTextValue();
+});
+$('text-input').addEventListener('beforeinput', (event) => {
+  if (event.isComposing || liveText.composing || /Composition/.test(event.inputType || '')) return;
+  // A new, genuine edit starts a fresh context after an interrupted IME. The
+  // trailing input event of the old composition itself must not be replayed.
+  liveText.discardCompositionInput = false;
+  if (event.inputType === 'deleteContentBackward' && !$('text-input').value && controlsEnabled()) {
+    if (event.cancelable) event.preventDefault();
+    if (enqueue({ action: 'text-edit', moveBefore: 0, deleteBefore: 1, text: '', moveAfter: 0 })) {
+      liveText.pending++;
+      liveText.message = '';
+      updateLiveTextStatus();
+    }
+  }
+});
+$('text-input').addEventListener('input', (event) => {
+  if (event.isComposing || liveText.composing) { updateLiveTextStatus(); return; }
+  if (liveText.discardCompositionInput) {
+    $('text-input').value = liveText.value;
+    updateLiveTextStatus();
+    return;
+  }
+  syncLiveTextValue();
+});
+$('clear-text-input')?.addEventListener('click', () => {
+  resetLiveText('已清空手机输入框，电脑上的文字保留。');
+  $('text-input').focus();
 });
 $('text-form').addEventListener('submit', (event) => {
   event.preventDefault();
-  const text = $('text-input').value;
-  if (!text || !controlsEnabled()) return;
-  if (text.length > 2000) { notice('每次最多输入 2000 个字符。', 'warning'); return; }
-  if (enqueue({ action: 'text', text })) {
-    $('text-input').value = '';
-    $('text-count').textContent = '0 / 2000';
-    $('send-text').disabled = true;
-  }
+  if (!liveText.composing) syncLiveTextValue();
 });
 for (const keyButton of document.querySelectorAll('[data-key]')) keyButton.addEventListener('click', () => {
   flushPointer();
+  if (keyButton.dataset.key === 'BACKSPACE' && controlsEnabled() && liveText.value && !liveText.composing) {
+    const units = textUnits(liveText.value);
+    units.pop();
+    $('text-input').value = units.join('');
+    syncLiveTextValue();
+    return;
+  }
   enqueue({ action: 'key', key: keyButton.dataset.key });
 });
 
@@ -1582,6 +1944,7 @@ function isTouchDevice() {
 }
 
 function releaseLayoutGesture() {
+  resetLiveText();
   clearTimeout(state.pointerTimer);
   state.pointerTimer = null;
   state.pendingPointer = null;
@@ -1724,25 +2087,37 @@ document.addEventListener('fullscreenchange', () => {
   updateExpandedLayout();
 });
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && expandedView.active) exitExpanded();
+  if (event.key !== 'Escape') return;
+  const settings = $('display-settings');
+  if (settings.open) {
+    settings.open = false;
+    settings.querySelector('summary').focus();
+  } else if (expandedView.active) exitExpanded();
 });
-function restoreVisibleConnection() {
+function restoreVisibleConnection(event) {
   if (document.hidden) return;
   state.destroying = false;
-  if (shouldReconnect() && !controlsEnabled()) {
+  // The initial pageshow follows our startup check. Only a restored page needs another one.
+  if (event?.type === 'pageshow' && !event.persisted) return;
+  if (!state.token && state.hostCheckFailed && !state.pairing) {
+    void initializeConnection();
+    return;
+  }
+  syncLayoutPolling(true);
+  if (shouldReconnect() && !pictureEnabled()) {
     cancelReconnect();
     void initializeConnection();
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { cancelReconnect(); pause(true); }
+  if (document.hidden) { cancelReconnect(); stopLayoutPolling(); pause(true); }
   else restoreVisibleConnection();
 });
 window.addEventListener('blur', () => {
   if (controlsEnabled() && performance.now() >= expandedView.transitionUntil) pause(true);
 });
 window.addEventListener('focus', restoreVisibleConnection);
-window.addEventListener('pagehide', () => { state.destroying = true; pause(true); });
+window.addEventListener('pagehide', () => { state.destroying = true; stopLayoutPolling(); pause(true); });
 window.addEventListener('pageshow', restoreVisibleConnection);
 window.addEventListener('online', restoreVisibleConnection);
 window.addEventListener('offline', () => {
@@ -1771,7 +2146,7 @@ function initializeConnection() {
   if (state.connectionTask) return state.connectionTask;
   const task = (async () => {
     await checkHost();
-    if (state.host && shouldReconnect() && !controlsEnabled()) await resume(true, true);
+    if (state.host && shouldReconnect() && !pictureEnabled()) await resume(true, true);
   })();
   state.connectionTask = task;
   void task.catch(() => {}).finally(() => {
